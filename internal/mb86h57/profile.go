@@ -1,0 +1,38 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 musemugi1980
+
+package mb86h57
+
+import "recgvmvpfz/internal/usbfs"
+
+// Profile は機種ごとの USB ID とエンドポイントの既定値。
+// 開いたあと実機の記述子が読めれば、そちらを優先する（device.go）。
+type Profile struct {
+	Name     string
+	ID       usbfs.ID
+	Verified bool // 実機で受信まで確認済みか
+	EPOut    uint8
+	EPTS     uint8
+	EPInt    uint8
+}
+
+// Profiles は対応機種の一覧。FZ と FZ-LO は同じ基板（TAYGETA-2、
+// MB86H57A + Sony MJ111）で、ファームウェアも小売 FZ のパッケージの
+// ものが FZ-LO で動くことを確認済み。そのため FZ も同じ手順で
+// 動く想定だが、実機未確認なので Verified=false。
+var Profiles = []Profile{
+	{Name: "GV-MVP/FZ-LO", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053e},
+		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+	{Name: "GV-MVP/FZ", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0533},
+		Verified: false, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+}
+
+// ProfileFor は USB ID に対応する Profile を返す。
+func ProfileFor(id usbfs.ID) (Profile, bool) {
+	for _, p := range Profiles {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return Profile{}, false
+}

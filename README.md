@@ -1,0 +1,99 @@
+# recgvmvpfz
+
+I-O DATA の USB テレビチューナー GV-MVP/FZ・FZ-LO を Linux で使う、地上波の録画コマンドです。
+Go だけで書いた 1 つのバイナリで、cgo・libusb を使わず、Linux の `usbfs` で機器を直接操作します。
+
+中の SoC（Fujitsu MB86H57A）の純正ファームウェアの手順をそのまま話します:
+ファームウェア投入 → Secure Auth（証明書チャレンジ + AES セッション）→ B-CAS 初期化 →
+選局 → TRC ファームウェア投入 → EP1 から TS を受け、Contents Key で復号して書き出します。
+放送の MULTI2 解除は機器内部で B-CAS カードと直接行われるため、ホスト側で ECM は扱いません。
+
+## 対応機種
+
+| 機種 | USB ID | 放送波 | B-CAS | 実機確認 |
+|---|---|---|---|---|
+| I-O DATA GV-MVP/FZ-LO | `04bb:053e` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-12、ch27 受信・復号・ffprobe まで） |
+| I-O DATA GV-MVP/FZ | `04bb:0533` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | 未（同じ基板 TAYGETA-2・同じファームウェアなので動作想定） |
+
+FZ-LO はロジテック LAN-W300NDTV ルータ同梱向けの FZ 派生機種で、「PC では使用できない」と
+されていたモデルです。基板は小売 FZ と同じ TAYGETA-2（MB86H57A + Sony MJ111）で、
+小売 FZ の純正ファームウェアがそのまま動きます。エンドポイント構成は実機の記述子を
+読んで合わせるので、FZ 実機でも構成が違えば吸収できるはずです（未確認）。
+
+## 参考にしたプロジェクト
+
+- [sh1ma/wanimochi-tv](https://github.com/sh1ma/wanimochi-tv)（GV-M2TV 用、macOS）: 純正プロトコルの出典。MB86H57/H58 + MJ111 の同系機種で、Secure Auth・B-CAS 中継・TRC 投入・TS 復号の手順はこれの写しです
+- [waya0125/recgvmvp](https://github.com/waya0125/recgvmvp) / rechz2w: コマンドの形と usbfs の実装の手本
+- [soralis0912/MB8AC031-CFW](https://github.com/soralis0912/MB8AC031-CFW): カスタムファームウェア経路（本ツールは使いません）
+
+## 必要なもの
+
+- 純正ドライバパッケージ（サポートソフト Ver.1.08 `gvmvpfz108.exe`）に入っているファームウェア 2 本
+  - `gvmvpfz_idle.bin`（232,000 バイト）
+  - `gvmvpfz_trc.bin`（834,944 バイト）
+  - ファームウェアはメーカーの著作物なので、このリポジトリには含めていません
+- mini B-CAS カード（本体裏面のスロットへ）
+- アンテナ
+
+## ビルド
+
+```bash
+go build -o recgvmvpfz ./cmd/recgvmvpfz
+go test ./...
+```
+
+## 使い方
+
+```text
+recgvmvpfz probe  [共通]
+recgvmvpfz card   [共通]
+recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+
+共通のフラグ:
+  --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
+  --idle-fw FILE   idle ファームウェア（既定 gvmvpfz_idle.bin）
+  --trc-fw FILE    trc ファームウェア（既定 gvmvpfz_trc.bin、record のみ）
+  --debug          途中経過を stderr に出す
+
+record のフラグ:
+  --channel N      物理チャンネル（必須）
+  --out FILE       出力先（既定 "-" = 標準出力）
+  --duration SEC   録画秒数（0 なら Ctrl-C まで）
+  --raw            Contents Key による復号をしない
+```
+
+### 実行例
+
+```bash
+# 機器の確認（ファームウェア不要）
+sudo ./recgvmvpfz probe
+
+# B-CAS カードの確認（idle ファームウェアを送って初期化する）
+sudo ./recgvmvpfz card --idle-fw /path/to/gvmvpfz_idle.bin
+
+# ch27 を 60 秒録画
+sudo ./recgvmvpfz record --channel 27 --duration 60 --out rec.ts \
+  --idle-fw /path/to/gvmvpfz_idle.bin --trc-fw /path/to/gvmvpfz_trc.bin --debug
+```
+
+機器の権限が要るので `sudo` か udev ルールで `/dev/bus/usb` へのアクセスを許可してください。
+
+## 実機確認の結果（FZ-LO、2026-12-12）
+
+Python プローブで段階的に確認した内容を Go に移植しました。テストには実機プローブの
+出力（鍵導出、B-CAS コマンドの暗号文、TS 復号）をゴールデンベクタとして入れています。
+
+- 挿した直後の LO ファームウェアが 0xBC レジスタ読みに応答し、0x80000 窓に `MB8AC018`
+- 小売 FZ の `gvmvpfz_idle.bin` を投入すると STATE `0x0000 → 0x0010`（Secure）
+- Secure Auth 通過（secure_version 0x01、password index 3）→ IDLE `0x0011`
+- B-CAS 初期化（INT/IDI 中継）と retainSecureEP で Contents Key を取得
+- MJ111 が ch27 に約 500 ms でロック、信号強度 32/100
+- TRC ファームウェア投入後に EP1 から約 1.96 MB/s で TS が流れ、
+  Contents Key で復号したサンプルを ffprobe が完全な放送 TS として認識
+  （Program 1024: mpeg2video 1440x1080、AAC 48 kHz、ARIB 字幕。1seg の Program 1408 も含む）
+
+未確認: 長時間の連続録画（ECM の追随含む）、GV-MVP/FZ 実機、1seg だけを取り出す方法。
+
+## ライセンス
+
+MIT

@@ -1,0 +1,262 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 musemugi1980
+
+// Package mb86h57 は Fujitsu MB86H57A（I-O DATA GV-MVP/FZ・FZ-LO の
+// メイン SoC）の純正ファームウェア向けプロトコルを実装する。
+//
+// 手順は sh1ma/wanimochi-tv（GV-M2TV 用、macOS）が公開した純正
+// プロトコルを FZ-LO 実機で検証しながら写したもの:
+//   - ベンダリクエスト 0xBC: レジスタ読み書き
+//   - ベンダリクエスト 0xB8: API コマンド（6 バイト、連番付き）
+//   - ベンダリクエスト 0xBD: MJ111 への I2C プロキシ
+//   - レジスタ窓 0x83000: セキュアコマンド（認証・鍵取得）
+//   - EP2 (bulk OUT): ファームウェア投入、EP1 (bulk IN): TS、
+//     EP3 (interrupt IN): ACK
+package mb86h57
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"recgvmvpfz/internal/usbfs"
+)
+
+// ベンダリクエストとレジスタ。
+const (
+	reqRegRW  = 0xBC
+	reqAPICmd = 0xB8
+	reqI2C    = 0xBD
+
+	regState     = 0x82008
+	regIRQStatus = 0x90074
+	regIRQEnable = 0x90078
+	regBootTrig  = 0x90070
+	regSecure    = 0x83000
+	regWindow    = 0x80000
+
+	i2cIndex = 0x1800
+)
+
+// Transport は mb86h57 が機器と話すのに必要な転送一式。
+// usbfs.Device が実装する。
+type Transport interface {
+	Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error)
+	BulkWrite(endpoint uint8, data []byte, timeoutMS uint32) (int, error)
+	InterruptRead(endpoint uint8, length int, timeoutMS uint32) ([]byte, error)
+	ClearHalt(endpoint uint8) error
+}
+
+// Device は開いた FZ/FZ-LO 1 台ぶんの状態。
+type Device struct {
+	t       Transport
+	Profile Profile
+
+	seq         byte
+	sessionKey  []byte // Secure Auth で導出した AES 鍵
+	contentsKey []byte // retainSecureEP で得た Contents Key
+
+	// Logf は途中経過の出力先（nil なら何も出さない）。
+	Logf func(format string, args ...any)
+}
+
+func (d *Device) logf(format string, args ...any) {
+	if d.Logf != nil {
+		d.Logf(format, args...)
+	}
+}
+
+// New は Transport と Profile から Device を作る。
+// エンドポイントは Profile の既定値を使う。実機の記述子で
+// 上書きしたいときは ApplyEndpoints を呼ぶ。
+func New(t Transport, p Profile) *Device {
+	return &Device{t: t, Profile: p}
+}
+
+// ApplyEndpoints は実機の記述子から読んだエンドポイントで既定値を
+// 上書きする。バルク OUT の最初、バルク IN の最初、割り込み IN の
+// 最初をそれぞれファームウェア投入・TS・ACK とみなす。
+func (d *Device) ApplyEndpoints(eps []usbfs.Endpoint) {
+	var out, ts, intr *usbfs.Endpoint
+	for i := range eps {
+		ep := &eps[i]
+		switch {
+		case ep.Address&0x80 == 0 && !ep.Interrupt && out == nil:
+			out = ep
+		case ep.Address&0x80 != 0 && !ep.Interrupt && ts == nil:
+			ts = ep
+		case ep.Address&0x80 != 0 && ep.Interrupt && intr == nil:
+			intr = ep
+		}
+	}
+	if out != nil {
+		d.Profile.EPOut = out.Address
+	}
+	if ts != nil {
+		d.Profile.EPTS = ts.Address
+	}
+	if intr != nil {
+		d.Profile.EPInt = intr.Address
+	}
+}
+
+// RegRead はベンダリクエスト 0xBC でレジスタを読む。
+func (d *Device) RegRead(reg uint32, length int) ([]byte, error) {
+	data := make([]byte, length)
+	n, err := d.t.Control(0xC0, reqRegRW, uint16((reg>>8)&0xF00), uint16(reg&0xFFFF), data, 2000)
+	if err != nil {
+		return nil, fmt.Errorf("レジスタ 0x%x 読み: %w", reg, err)
+	}
+	return data[:n], nil
+}
+
+// RegWrite はベンダリクエスト 0xBC でレジスタへ書く。
+func (d *Device) RegWrite(reg uint32, data []byte) error {
+	_, err := d.t.Control(0x40, reqRegRW, uint16((reg>>8)&0xF00), uint16(reg&0xFFFF), data, 2000)
+	if err != nil {
+		return fmt.Errorf("レジスタ 0x%x 書き: %w", reg, err)
+	}
+	return nil
+}
+
+// ReadState は REG_STATE（0x82008）を big-endian の 16 ビットで返す。
+func (d *Device) ReadState() (uint16, error) {
+	b, err := d.RegRead(regState, 2)
+	if err != nil {
+		return 0, err
+	}
+	if len(b) < 2 {
+		return 0, errors.New("STATE の読みが短い")
+	}
+	return uint16(b[0])<<8 | uint16(b[1]), nil
+}
+
+// ChipWindow は 0x80000 窓の先頭（"MB8AC018" のはず）を読む。
+func (d *Device) ChipWindow() (string, error) {
+	b, err := d.RegRead(regWindow, 8)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
+}
+
+// APICmd は 0xB8 の API コマンド（6 バイト）を送る。cmd[1] は連番で
+// 上書きされる（0..0x3E を循環）。
+func (d *Device) APICmd(cmd [6]byte) error {
+	cmd[1] = d.seq
+	if d.seq+1 >= 0x3F {
+		d.seq = 0
+	} else {
+		d.seq++
+	}
+	_, err := d.t.Control(0x40, reqAPICmd, 0, 0, cmd[:], 2000)
+	if err != nil {
+		return fmt.Errorf("API コマンド %x: %w", cmd, err)
+	}
+	return nil
+}
+
+// GetAck は EP3 の割り込みメッセージを 1 つ読む。来なければ nil。
+func (d *Device) GetAck(timeoutMS uint32) []byte {
+	msg, err := d.t.InterruptRead(d.Profile.EPInt, 64, timeoutMS)
+	if err != nil {
+		return nil
+	}
+	return msg
+}
+
+// waitStateChange は 0x20（STATE_CHANGE）の割り込みが来るまで ACK を読む。
+func (d *Device) waitStateChange(tries int, timeoutMS uint32) bool {
+	for i := 0; i < tries; i++ {
+		msg := d.GetAck(timeoutMS)
+		if len(msg) > 0 && msg[0] == 0x20 {
+			return true
+		}
+	}
+	return false
+}
+
+// Boot は STATE が 0x0000 の機器へ idle ファームウェアを投入して
+// Secure 状態（0x0010）へ進める。すでに投入済みなら何もしない。
+// 戻り値は現在の STATE。
+func (d *Device) Boot(idleFW []byte) (uint16, error) {
+	st, err := d.ReadState()
+	if err != nil {
+		return 0, err
+	}
+	d.logf("STATE before: 0x%04x", st)
+	if st != 0x0000 {
+		return st, nil
+	}
+	// IRQ の ready ビットが立つまで待って消す。
+	for i := 0; i < 100; i++ {
+		b, err := d.RegRead(regIRQStatus, 2)
+		if err != nil {
+			return 0, err
+		}
+		if len(b) >= 2 && b[1]&0x04 != 0 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x04}); err != nil {
+		return 0, err
+	}
+	_ = d.t.ClearHalt(d.Profile.EPOut)
+	sent := 0
+	for sent < len(idleFW) {
+		n, err := d.t.BulkWrite(d.Profile.EPOut, idleFW[sent:], 5000)
+		sent += n
+		if err != nil {
+			return 0, fmt.Errorf("ファームウェア投入: %w", err)
+		}
+	}
+	d.logf("uploaded %d bytes", sent)
+	if err := d.RegWrite(regBootTrig, []byte{0x00, 0x04}); err != nil {
+		return 0, err
+	}
+	time.Sleep(time.Second)
+	st, err = d.ReadState()
+	if err != nil {
+		return 0, err
+	}
+	d.logf("STATE after boot: 0x%04x", st)
+	return st, nil
+}
+
+// GoIdle は IDLE コマンドを送り、STATE が 0x0011 になるのを待つ。
+func (d *Device) GoIdle() (uint16, error) {
+	if err := d.APICmd([6]byte{0x00, 0x00, 0x01, 0x00, 0x00, 0x00}); err != nil {
+		return 0, err
+	}
+	if d.waitStateChange(30, 500) {
+		d.logf("STATE_CHANGE received")
+	}
+	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x04}); err != nil {
+		return 0, err
+	}
+	time.Sleep(200 * time.Millisecond)
+	var st uint16
+	for i := 0; i < 5; i++ {
+		var err error
+		st, err = d.ReadState()
+		if err != nil {
+			return 0, err
+		}
+		d.logf("STATE poll %d: 0x%04x", i, st)
+		if st == 0x0011 {
+			return st, nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return st, fmt.Errorf("IDLE にならない (state 0x%04x)", st)
+}
+
+// StopStream はストリーム停止コマンド（0x05 のサブ 0x00）を送る。
+func (d *Device) StopStream() {
+	_ = d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x00})
+	_ = d.GetAck(500)
+}
+
+// ContentsKey は retainSecureEP で得た Contents Key（未取得なら nil）。
+func (d *Device) ContentsKey() []byte { return d.contentsKey }
