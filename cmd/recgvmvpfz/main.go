@@ -1,0 +1,377 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 musemugi1980
+
+// recgvmvpfz は I-O DATA GV-MVP/FZ・FZ-LO（Fujitsu MB86H57A）を
+// Linux で使う録画コマンド。純正ファームウェアの手順を usbfs で
+// 直接操作する。ファームウェアはメーカーの著作物なので同梱せず、
+// 純正ドライバパッケージの gvmvpfz_idle.bin / gvmvpfz_trc.bin を
+// フラグで渡す。
+package main
+
+import (
+	"bytes"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"recgvmvpfz/internal/mb86h57"
+	"recgvmvpfz/internal/stream"
+	"recgvmvpfz/internal/usbfs"
+)
+
+const usage = `使い方:
+  recgvmvpfz probe  [共通]
+  recgvmvpfz card   [共通]
+  recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+
+共通のフラグ:
+  --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
+  --idle-fw FILE   idle ファームウェア（既定 gvmvpfz_idle.bin）
+  --trc-fw FILE    trc ファームウェア（既定 gvmvpfz_trc.bin、record のみ）
+  --debug          途中経過を stderr に出す
+
+record のフラグ:
+  --channel N      物理チャンネル（必須）
+  --out FILE       出力先（既定 "-" = 標準出力）
+  --duration SEC   録画秒数（0 なら Ctrl-C まで）
+  --raw            Contents Key による復号をしない
+`
+
+type commonFlags struct {
+	device string
+	idleFW string
+	trcFW  string
+	debug  bool
+}
+
+func addCommon(fs *flag.FlagSet) *commonFlags {
+	c := &commonFlags{}
+	fs.StringVar(&c.device, "device", "", "機器ファイルの場所")
+	fs.StringVar(&c.idleFW, "idle-fw", "", "idle ファームウェアの場所")
+	fs.StringVar(&c.trcFW, "trc-fw", "", "trc ファームウェアの場所")
+	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
+	return c
+}
+
+// findPath は機器ファイルの場所と Profile を決める。
+func findPath(c *commonFlags) (string, mb86h57.Profile, error) {
+	if c.device != "" {
+		id, err := usbfs.ReadID(c.device)
+		if err != nil {
+			return "", mb86h57.Profile{}, err
+		}
+		p, ok := mb86h57.ProfileFor(id)
+		if !ok {
+			return "", mb86h57.Profile{}, fmt.Errorf("%s は対応機種ではない (%s)", c.device, id)
+		}
+		return c.device, p, nil
+	}
+	for _, p := range mb86h57.Profiles {
+		found, err := usbfs.Find(p.ID)
+		if err != nil {
+			return "", mb86h57.Profile{}, err
+		}
+		if len(found) > 0 {
+			return found[0], p, nil
+		}
+	}
+	return "", mb86h57.Profile{}, fmt.Errorf("対応機種が見つからない（FZ / FZ-LO を接続してください）")
+}
+
+// openPath は機器ファイルを開き、インターフェースを取る。
+// 実機の記述子が読めればエンドポイントはそちらを優先する。
+func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*usbfs.Device, *mb86h57.Device, error) {
+	raw, err := usbfs.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := raw.Claim(0); err != nil {
+		raw.Close()
+		return nil, nil, err
+	}
+	dev := mb86h57.New(raw, profile)
+	if eps, err := usbfs.ReadEndpoints(path); err == nil {
+		dev.ApplyEndpoints(eps)
+	}
+	if c.debug {
+		dev.Logf = func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, format+"\n", args...)
+		}
+		dev.Logf("%s (%s) EP out=0x%02x ts=0x%02x int=0x%02x",
+			profile.Name, path, dev.Profile.EPOut, dev.Profile.EPTS, dev.Profile.EPInt)
+	}
+	return raw, dev, nil
+}
+
+// openDevice は機器を探して開く。
+func openDevice(c *commonFlags) (*usbfs.Device, *mb86h57.Device, error) {
+	path, profile, err := findPath(c)
+	if err != nil {
+		return nil, nil, err
+	}
+	return openPath(path, profile, c)
+}
+
+// ensureUsable は機器が既知の状態にいるか確かめる。
+// セッション終了後しばらくするとファームがハングして STATE が
+// 0xFFFF に化けることがある。USB バスリセットでは復旧しない
+// （dmesg でリセット実行を確認済み）ため、抜き挿しを促す。
+func ensureUsable(c *commonFlags, raw *usbfs.Device, dev *mb86h57.Device) (*usbfs.Device, *mb86h57.Device, error) {
+	st, err := dev.ReadState()
+	w, _ := dev.ChipWindow()
+	sane := err == nil && (st == 0x0000 || st == 0x0010 || st == 0x0011 || st == 0x0001 || w == "MB8AC018")
+	if sane {
+		return raw, dev, nil
+	}
+	return nil, nil, fmt.Errorf("機器のファームウェアが応答しない状態です (STATE 0x%04x)。USB バスリセットでは復旧しないため、機器を一度抜き挿ししてください", st)
+}
+
+func loadFirmware(flagPath, defaultName string) ([]byte, error) {
+	path := flagPath
+	if path == "" {
+		path = defaultName
+	}
+	fw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("ファームウェア %s を読めない: %w（純正ドライバパッケージから用意してください）", path, err)
+	}
+	if !bytes.HasPrefix(fw, []byte("MB8AC018")) {
+		return nil, fmt.Errorf("%s は MB86H57 用ファームウェアではない", path)
+	}
+	return fw, nil
+}
+
+// bootToIdle は firmware 投入 → Secure Auth → IDLE まで進める。
+func bootToIdle(dev *mb86h57.Device, c *commonFlags) error {
+	idle, err := loadFirmware(c.idleFW, "gvmvpfz_idle.bin")
+	if err != nil {
+		return err
+	}
+	st, err := dev.Boot(idle)
+	if err != nil {
+		return err
+	}
+	if st == 0x0001 {
+		// 前のプロセスが TRC 状態のまま残した機器は IDLE へ戻す。
+		if st, err = dev.ReturnToIdle(); err != nil {
+			return err
+		}
+	}
+	switch st {
+	case 0x0010:
+		if err := dev.Authenticate(); err != nil {
+			return err
+		}
+		_, err := dev.GoIdle()
+		return err
+	case 0x0011:
+		// IDLE でもセキュア窓は使える（retainSecureEP がその証拠）ので、
+		// その場で認証し直してセッションを作り直す。
+		if err := dev.Authenticate(); err != nil {
+			return fmt.Errorf("IDLE 状態での再認証に失敗 (%v)。一度抜き挿ししてから実行してください", err)
+		}
+		return nil
+	default:
+		return fmt.Errorf("想定外の STATE 0x%04x", st)
+	}
+}
+
+func cmdProbe(args []string) error {
+	fs := flag.NewFlagSet("probe", flag.ExitOnError)
+	c := addCommon(fs)
+	fs.Parse(args)
+	raw, dev, err := openDevice(c)
+	if err != nil {
+		return err
+	}
+	defer raw.Close()
+	fmt.Printf("機種: %s (%s)\n", dev.Profile.Name, dev.Profile.ID)
+	if dev.Profile.Verified {
+		fmt.Println("実機確認: 済み")
+	} else {
+		fmt.Println("実機確認: 未（同系機種として想定）")
+	}
+	if w, err := dev.ChipWindow(); err == nil {
+		fmt.Printf("チップ窓 0x80000: %q\n", w)
+	}
+	if st, err := dev.ReadState(); err == nil {
+		fmt.Printf("STATE: 0x%04x\n", st)
+	}
+	return nil
+}
+
+func cmdCard(args []string) error {
+	fs := flag.NewFlagSet("card", flag.ExitOnError)
+	c := addCommon(fs)
+	fs.Parse(args)
+	raw, dev, err := openDevice(c)
+	if err != nil {
+		return err
+	}
+	if raw, dev, err = ensureUsable(c, raw, dev); err != nil {
+		return err
+	}
+	defer raw.Close()
+	if err := bootToIdle(dev, c); err != nil {
+		return err
+	}
+	info, err := dev.InitBCAS()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("カード ID: %d (0x%016x)\n", info.CardID, info.CardID)
+	fmt.Printf("Contents Key: 取得済み（%d バイト）\n", len(dev.ContentsKey()))
+	return nil
+}
+
+func cmdRecord(args []string) error {
+	fs := flag.NewFlagSet("record", flag.ExitOnError)
+	c := addCommon(fs)
+	channel := fs.Int("channel", 0, "物理チャンネル")
+	outPath := fs.String("out", "-", "出力先ファイル")
+	duration := fs.Int("duration", 0, "録画秒数（0 なら Ctrl-C まで）")
+	rawTS := fs.Bool("raw", false, "復号しない")
+	fs.Parse(args)
+	if *channel <= 0 {
+		return fmt.Errorf("--channel が必要です")
+	}
+	raw, dev, err := openDevice(c)
+	if err != nil {
+		return err
+	}
+	if raw, dev, err = ensureUsable(c, raw, dev); err != nil {
+		return err
+	}
+	defer raw.Close()
+	if err := bootToIdle(dev, c); err != nil {
+		return err
+	}
+	if _, err := dev.InitBCAS(); err != nil {
+		return err
+	}
+	if err := dev.SetGPIO(); err != nil {
+		return err
+	}
+	reg03, err := dev.InitTuner()
+	if err != nil {
+		return err
+	}
+	if reg03 != 0x80 {
+		fmt.Fprintf(os.Stderr, "警告: チューナーレジスタ 0x03 = 0x%02x（想定 0x80）\n", reg03)
+	}
+	locked, strength, err := dev.Tune(*channel)
+	if err != nil {
+		return err
+	}
+	if !locked {
+		return fmt.Errorf("ch%d にロックしない（信号強度 %d/100）", *channel, strength)
+	}
+	trc, err := loadFirmware(c.trcFW, "gvmvpfz_trc.bin")
+	if err != nil {
+		return err
+	}
+	if _, err := dev.LoadTRC(trc); err != nil {
+		return err
+	}
+
+	var out io.Writer = os.Stdout
+	var file *os.File
+	if *outPath != "-" {
+		file, err = os.Create(*outPath)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		out = file
+	}
+
+	strm, err := raw.StartStream(dev.Profile.EPTS, 12, 32768, 128)
+	if err != nil {
+		return err
+	}
+	defer strm.Stop()
+	if err := dev.StartStream(); err != nil {
+		return err
+	}
+	defer dev.StopStream()
+
+	var dec *stream.Decryptor
+	if !*rawTS {
+		dec, err = stream.NewDecryptor(dev.ContentsKey())
+		if err != nil {
+			return err
+		}
+	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	var deadline <-chan time.Time
+	if *duration > 0 {
+		t := time.NewTimer(time.Duration(*duration) * time.Second)
+		defer t.Stop()
+		deadline = t.C
+	}
+	fmt.Fprintf(os.Stderr, "録画中: ch%d（強度 %d/100）\n", *channel, strength)
+	var total int64
+	pz := &stream.Packetizer{}
+loop:
+	for {
+		select {
+		case chunk, ok := <-strm.Chunks:
+			if !ok {
+				break loop
+			}
+			pz.Write(chunk)
+			for {
+				pkt := pz.Next()
+				if pkt == nil {
+					break
+				}
+				if dec != nil {
+					dec.Decrypt(pkt)
+				}
+				if _, err := out.Write(pkt); err != nil {
+					return fmt.Errorf("出力に書けない: %w", err)
+				}
+				total += int64(len(pkt))
+			}
+		case <-sig:
+			break loop
+		case <-deadline:
+			break loop
+		}
+	}
+	fmt.Fprintf(os.Stderr, "終了: %d バイト（URB エラー %d、捨てた塊 %d）\n",
+		total, strm.Errors, strm.Dropped)
+	return nil
+}
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	var err error
+	switch os.Args[1] {
+	case "probe":
+		err = cmdProbe(os.Args[2:])
+	case "card":
+		err = cmdCard(os.Args[2:])
+	case "record":
+		err = cmdRecord(os.Args[2:])
+	case "-h", "--help", "help":
+		fmt.Fprint(os.Stderr, usage)
+		return
+	default:
+		fmt.Fprintf(os.Stderr, "知らないサブコマンドです: %s\n%s", os.Args[1], usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "エラー: %v\n", err)
+		os.Exit(1)
+	}
+}
