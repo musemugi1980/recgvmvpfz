@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -111,13 +112,33 @@ func (s *Stream) submit(i int) error {
 }
 
 // reap は終わった URB を 1 つ待って、その番号を返す。
+// Go の os.File は fd をノンブロッキングにするので、完了した URB が
+// ないと REAPURB は即座に EAGAIN を返す。完了まで粘る（停止中は
+// 打ち切る）。
 func (s *Stream) reap() (int, bool) {
-	var addr uintptr
-	if _, err := ioctl(s.device.fd, ioctlReapURB, uintptr(unsafe.Pointer(&addr))); err != nil {
-		return 0, false
+	var giveUp time.Time
+	for {
+		var addr uintptr
+		_, err := ioctl(s.device.fd, ioctlReapURB, uintptr(unsafe.Pointer(&addr)))
+		if err == nil {
+			i, ok := s.byAddr[addr]
+			return i, ok
+		}
+		if err != syscall.EAGAIN {
+			return 0, false
+		}
+		s.mu.Lock()
+		stopping := s.stopping
+		s.mu.Unlock()
+		if stopping {
+			if giveUp.IsZero() {
+				giveUp = time.Now().Add(2 * time.Second)
+			} else if time.Now().After(giveUp) {
+				return 0, false
+			}
+		}
+		time.Sleep(time.Millisecond)
 	}
-	i, ok := s.byAddr[addr]
-	return i, ok
 }
 
 func (s *Stream) run() {
