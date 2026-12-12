@@ -16,7 +16,18 @@ import (
 // URB とバッファは mmap のメモリに置く。完了待ちは REAPURBND で
 // ポーリングし、期限が来たら DISCARD してから回収する。
 
-var ioctlReapURBND = ioc(iocWrite, 13, unsafe.Sizeof(uintptr(0)))
+var (
+	ioctlReapURBND = ioc(iocWrite, 13, unsafe.Sizeof(uintptr(0)))
+	ioctlReset     = ioc(iocNone, 20, 0)
+)
+
+// Reset は USBDEVFS_RESET で機器をバスリセットする。
+// 抜き挿し相当で、RAM 上のファームウェアは消える。発行した
+// あとこの Device は使えないので、閉じて探し直すこと。
+func (d *Device) Reset() error {
+	_, err := ioctl(d.fd, ioctlReset, 0)
+	return err
+}
 
 const urbTypeInterrupt = 1
 
