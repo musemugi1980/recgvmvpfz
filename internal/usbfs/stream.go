@@ -42,8 +42,9 @@ type Stream struct {
 	done        chan struct{}
 
 	// 数え（Stop のあとで読む）
-	Dropped int // Chunks がいっぱいで捨てた回数
-	Errors  int // 失敗で終わった URB の数
+	Dropped   int   // Chunks がいっぱいで捨てた回数
+	Errors    int   // 失敗で終わった URB の数
+	ReapError error // reap 自体が失敗して受信が止まったときのエラー
 	// LastError は最後に失敗した URB の状態
 	LastError error
 }
@@ -122,9 +123,15 @@ func (s *Stream) reap() (int, bool) {
 		_, err := ioctl(s.device.fd, ioctlReapURB, uintptr(unsafe.Pointer(&addr)))
 		if err == nil {
 			i, ok := s.byAddr[addr]
+			if !ok && s.ReapError == nil {
+				s.ReapError = fmt.Errorf("知らない URB が戻った: 0x%x", addr)
+			}
 			return i, ok
 		}
 		if err != syscall.EAGAIN {
+			if s.ReapError == nil {
+				s.ReapError = err
+			}
 			return 0, false
 		}
 		s.mu.Lock()

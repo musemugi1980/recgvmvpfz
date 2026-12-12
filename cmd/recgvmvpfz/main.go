@@ -327,9 +327,23 @@ func cmdRecord(args []string) error {
 	fmt.Fprintf(os.Stderr, "録画中: ch%d（強度 %d/100）\n", *channel, strength)
 	var total, received int64
 	pz := &stream.Packetizer{}
+	// 20 秒ごとに信号強度を読む。純正ソフトが表示用に読むのと
+	// 同じ操作で、機器側のウォッチドッグ対策も兼ねる。
+	// あわせて受信量の経過を出す（止まった時点が見えるように）。
+	tick := time.NewTicker(20 * time.Second)
+	defer tick.Stop()
+	started := time.Now()
 loop:
 	for {
 		select {
+		case <-tick.C:
+			if s, err := dev.SignalStrength(); err == nil {
+				strength = s
+			}
+			if c.debug {
+				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100）\n",
+					time.Since(started).Round(time.Second), received, strength)
+			}
 		case chunk, ok := <-strm.Chunks:
 			if !ok {
 				break loop
@@ -357,6 +371,9 @@ loop:
 	}
 	fmt.Fprintf(os.Stderr, "終了: %d バイト（受信 %d バイト、URB エラー %d、捨てた塊 %d）\n",
 		total, received, strm.Errors, strm.Dropped)
+	if strm.ReapError != nil {
+		fmt.Fprintf(os.Stderr, "受信の回収が失敗していました: %v\n", strm.ReapError)
+	}
 	return nil
 }
 
