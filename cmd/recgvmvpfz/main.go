@@ -289,11 +289,17 @@ func cmdRecord(args []string) error {
 		out = file
 	}
 
+	if c.debug {
+		fmt.Fprintln(os.Stderr, "USB ストリームを開始します")
+	}
 	strm, err := raw.StartStream(dev.Profile.EPTS, 12, 32768, 128)
 	if err != nil {
 		return err
 	}
 	defer strm.Stop()
+	if c.debug {
+		fmt.Fprintln(os.Stderr, "START コマンドを送ります")
+	}
 	if err := dev.StartStream(); err != nil {
 		return err
 	}

@@ -72,9 +72,15 @@ func (d *Device) oneShot(typ, endpoint uint8, data []byte, timeoutMS uint32) (in
 		}
 		if time.Now().After(deadline) {
 			_, _ = ioctl(d.fd, ioctlDiscardURB, uintptr(unsafe.Pointer(u)))
-			// 破棄した URB を回収してから戻る。
-			var got uintptr
-			_, _ = ioctl(d.fd, ioctlReapURB, uintptr(unsafe.Pointer(&got)))
+			// 破棄した URB の回収は上限付きで待つ（無期限には待たない）。
+			giveUp := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(giveUp) {
+				var got uintptr
+				if _, err := ioctl(d.fd, ioctlReapURBND, uintptr(unsafe.Pointer(&got))); err == nil {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
 			runtime.KeepAlive(memory)
 			return 0, ErrTimeout
 		}
