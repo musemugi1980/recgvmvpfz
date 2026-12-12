@@ -289,6 +289,16 @@ func cmdRecord(args []string) error {
 		out = file
 	}
 
+	// 検証済みプローブの順序に合わせる: TS エンドポイントの
+	// ハルトを解いてから START を送り、その後に受信を始める。
+	_ = raw.ClearHalt(dev.Profile.EPTS)
+	if c.debug {
+		fmt.Fprintln(os.Stderr, "START コマンドを送ります")
+	}
+	if err := dev.StartStream(); err != nil {
+		return err
+	}
+	defer dev.StopStream()
 	if c.debug {
 		fmt.Fprintln(os.Stderr, "USB ストリームを開始します")
 	}
@@ -297,13 +307,6 @@ func cmdRecord(args []string) error {
 		return err
 	}
 	defer strm.Stop()
-	if c.debug {
-		fmt.Fprintln(os.Stderr, "START コマンドを送ります")
-	}
-	if err := dev.StartStream(); err != nil {
-		return err
-	}
-	defer dev.StopStream()
 
 	var dec *stream.Decryptor
 	if !*rawTS {
@@ -322,7 +325,7 @@ func cmdRecord(args []string) error {
 		deadline = t.C
 	}
 	fmt.Fprintf(os.Stderr, "録画中: ch%d（強度 %d/100）\n", *channel, strength)
-	var total int64
+	var total, received int64
 	pz := &stream.Packetizer{}
 loop:
 	for {
@@ -331,6 +334,7 @@ loop:
 			if !ok {
 				break loop
 			}
+			received += int64(len(chunk))
 			pz.Write(chunk)
 			for {
 				pkt := pz.Next()
@@ -351,8 +355,8 @@ loop:
 			break loop
 		}
 	}
-	fmt.Fprintf(os.Stderr, "終了: %d バイト（URB エラー %d、捨てた塊 %d）\n",
-		total, strm.Errors, strm.Dropped)
+	fmt.Fprintf(os.Stderr, "終了: %d バイト（受信 %d バイト、URB エラー %d、捨てた塊 %d）\n",
+		total, received, strm.Errors, strm.Dropped)
 	return nil
 }
 

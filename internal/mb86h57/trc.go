@@ -81,7 +81,12 @@ func (d *Device) StartStream() error {
 	if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x02}); err != nil {
 		return err
 	}
-	_ = d.GetAck(1000)
+	ack := d.GetAck(1000)
+	if ack == nil {
+		d.logf("START ack: (none)")
+	} else {
+		d.logf("START ack: % x", ack)
+	}
 	time.Sleep(100 * time.Millisecond)
 	return nil
 }
