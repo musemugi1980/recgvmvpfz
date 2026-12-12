@@ -252,6 +252,35 @@ func (d *Device) GoIdle() (uint16, error) {
 	return st, fmt.Errorf("IDLE にならない (state 0x%04x)", st)
 }
 
+// ReturnToIdle は TRC 状態（0x0001）から IDLE（0x0011）へ戻す。
+// wanimochi-tv のチャンネル変更手順の 2 段階停止（サブ 0x04 で
+// TRC を止め、サブ 0x01 で IDLE へ遷移させる）の写し。
+// 前のプロセスが record のまま終わった機器を再利用するために使う。
+func (d *Device) ReturnToIdle() (uint16, error) {
+	if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}); err != nil {
+		return 0, err
+	}
+	d.waitStateChange(5, 2000)
+	if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}); err != nil {
+		return 0, err
+	}
+	d.waitStateChange(5, 2000)
+	time.Sleep(500 * time.Millisecond)
+	var st uint16
+	for i := 0; i < 10; i++ {
+		var err error
+		st, err = d.ReadState()
+		if err != nil {
+			return 0, err
+		}
+		if st == 0x0011 {
+			return st, nil
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+	return st, fmt.Errorf("IDLE に戻らない (state 0x%04x)", st)
+}
+
 // StopStream はストリーム停止コマンド（0x05 のサブ 0x00）を送る。
 func (d *Device) StopStream() {
 	_ = d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x00})
