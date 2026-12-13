@@ -341,8 +341,10 @@ loop:
 				strength = s
 			}
 			if c.debug {
-				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100）\n",
-					time.Since(started).Round(time.Second), received, strength)
+				st, _ := dev.ReadState()
+				irq, _ := dev.ReadIRQStatus()
+				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100、STATE 0x%04x、IRQ 0x%04x）\n",
+					time.Since(started).Round(time.Second), received, strength, st, irq)
 			}
 		case chunk, ok := <-strm.Chunks:
 			if !ok {
@@ -373,6 +375,19 @@ loop:
 		total, received, strm.Errors, strm.Dropped)
 	if strm.ReapError != nil {
 		fmt.Fprintf(os.Stderr, "受信の回収が失敗していました: %v\n", strm.ReapError)
+	}
+	if c.debug {
+		// 診断: ストリームを止めてから EP3 に残っている自発
+		// メッセージを回収する。受信中に読むと usbfs の URB
+		// 回収が競合するので、必ず停止後に行う。
+		strm.Stop()
+		for i := 0; i < 16; i++ {
+			msg := dev.GetAck(300)
+			if len(msg) == 0 {
+				break
+			}
+			fmt.Fprintf(os.Stderr, "EP3 残留 %d: % x\n", i, msg)
+		}
 	}
 	return nil
 }

@@ -16,15 +16,17 @@ type Profile struct {
 	EPInt    uint8
 }
 
-// Profiles は対応機種の一覧。FZ と FZ-LO は同じ基板（TAYGETA-2、
+// Profiles は対応機種の一覧。FZ 系は同じ基板（TAYGETA-2、
 // MB86H57A + Sony MJ111）で、ファームウェアも小売 FZ のパッケージの
-// ものが FZ-LO で動くことを確認済み。そのため FZ も同じ手順で
-// 動く想定だが、実機未確認なので Verified=false。
+// ものが FZ-LO / FZ-WH で動くことを確認済み（2026-12-13）。
+// 小売 FZ も同じ手順で動く想定だが、実機未確認なので Verified=false。
 var Profiles = []Profile{
 	{Name: "GV-MVP/FZ-LO", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053e},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-MVP/FZ", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0533},
 		Verified: false, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+	{Name: "GV-MVP/FZ/WH", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0539},
+		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 }
 
 // ProfileFor は USB ID に対応する Profile を返す。

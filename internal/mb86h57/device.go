@@ -131,6 +131,18 @@ func (d *Device) ReadState() (uint16, error) {
 	return uint16(b[0])<<8 | uint16(b[1]), nil
 }
 
+// ReadIRQStatus は IRQ_STATUS レジスタ（2 バイト）を返す。診断用。
+func (d *Device) ReadIRQStatus() (uint16, error) {
+	b, err := d.RegRead(regIRQStatus, 2)
+	if err != nil {
+		return 0, err
+	}
+	if len(b) < 2 {
+		return 0, errors.New("IRQ_STATUS の読みが短い")
+	}
+	return uint16(b[0])<<8 | uint16(b[1]), nil
+}
+
 // ChipWindow は 0x80000 窓の先頭（"MB8AC018" のはず）を読む。
 func (d *Device) ChipWindow() (string, error) {
 	b, err := d.RegRead(regWindow, 8)
