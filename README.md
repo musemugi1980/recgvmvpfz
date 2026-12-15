@@ -1,6 +1,6 @@
 # recgvmvpfz
 
-I-O DATA の USB テレビチューナー GV-MVP/FZ・FZ-LO を Linux で使う、地上波の録画コマンドです。
+I-O DATA の USB テレビチューナー GV-MVP/FZ・FZ/WH・FZ-LO を Linux で使う、地上波の録画コマンドです。
 Go だけで書いた 1 つのバイナリで、cgo・libusb を使わず、Linux の `usbfs` で機器を直接操作します。
 
 中の SoC（Fujitsu MB86H57A）の純正ファームウェアの手順をそのまま話します:
@@ -13,6 +13,7 @@ Go だけで書いた 1 つのバイナリで、cgo・libusb を使わず、Linu
 | 機種 | USB ID | 放送波 | B-CAS | 実機確認 |
 |---|---|---|---|---|
 | I-O DATA GV-MVP/FZ-LO | `04bb:053e` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-12、ch27 受信・復号・ffprobe まで） |
+| I-O DATA GV-MVP/FZ/WH | `04bb:0539` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-13。導出される AES 鍵は FZ-LO と同一 = シードはファミリー共通） |
 | I-O DATA GV-MVP/FZ | `04bb:0533` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | 未（同じ基板 TAYGETA-2・同じファームウェアなので動作想定） |
 
 FZ-LO はロジテック LAN-W300NDTV ルータ同梱向けの FZ 派生機種で、「PC では使用できない」と
@@ -60,7 +61,19 @@ record のフラグ:
   --out FILE       出力先（既定 "-" = 標準出力）
   --duration SEC   録画秒数（0 なら Ctrl-C まで）
   --raw            Contents Key による復号をしない
+
+診断用のフラグ（record）:
+  --keepalive MODES  受信中の定常動作（poll = 公式の 58ms ポーリング、
+                     periodic = 約 31 秒ごとのセキュアコマンド対、
+                     カンマで複数指定可）
+  --pid-filter       START 直後に純正と同じ PID フィルタ登録を行う
+  --skip-interrupt-setup  認証前の割り込み一括設定を送らない
 ```
+
+**長時間録画の注意**: セッション維持に必要な周期セキュアコマンド対は、
+現在は診断フラグ `--keepalive poll,periodic` の中にあります。約 60 秒を
+超える録画では付けないとファームウェアがハングして受信が止まります
+（標準動作への組み込みは未実施）。
 
 ### 実行例
 
@@ -71,9 +84,10 @@ sudo ./recgvmvpfz probe
 # B-CAS カードの確認（idle ファームウェアを送って初期化する）
 sudo ./recgvmvpfz card --idle-fw /path/to/gvmvpfz_idle.bin
 
-# ch27 を 60 秒録画
+# ch27 を 60 秒録画（長時間録画に必要な定常動作フラグ付き）
 sudo ./recgvmvpfz record --channel 27 --duration 60 --out rec.ts \
-  --idle-fw /path/to/gvmvpfz_idle.bin --trc-fw /path/to/gvmvpfz_trc.bin --debug
+  --idle-fw /path/to/gvmvpfz_idle.bin --trc-fw /path/to/gvmvpfz_trc.bin \
+  --pid-filter --keepalive poll,periodic --debug
 ```
 
 機器の権限が要るので `sudo` か udev ルールで `/dev/bus/usb` へのアクセスを許可してください。
@@ -95,13 +109,32 @@ Python プローブで段階的に確認した内容を Go に移植しました
   boot → 認証 → B-CAS → 選局 → TRC → 受信 → 復号まで通し、10 秒で
   17,792,884 バイト（受信 17,793,024 バイト、URB エラー 0、欠落 0）。
   ffprobe の結果は Python 版の検証と一致
+- **長時間録画を確認（2026-12-15）**: 当初は受信が約 62 秒で無言で
+  止まっていた（ファームウェアの CPU ハング）。公式 Windows
+  キャプチャと純正ドライバ `gvmvpfz.sys` の静的解析から、約 31 秒
+  ごとのセキュアコマンド対とそのパラメータ導出
+  （`SHA1(cmd1 応答平文[16:48] ‖ magicNumber ‖ uint32be(counter))`、
+  counter は認証後に 1 から開始）を特定して実装。FZ-LO で 180 秒、
+  **FZ/WH で 30 分（3,511,255,040 バイト、URB エラー 0）の完走**を
+  確認し、ffprobe でも TS が切れ目なく続いていることを確認した
+- **終了処理を確認（2026-12-15）**: 公式の終了シーケンス（解放 →
+  受信を回したまま 2 段階停止 → IDLE → 解放）を実装し、両実機で
+  健全な IDLE（STATE `0x0011`）へ戻ることを確認した
 
-機器の癖: セッション終了後しばらくするとファームウェアがハングして
-STATE が `0xFFFF` になり、USB バスリセットでは復旧しません。
-次の実行の前に機器を抜き挿ししてください（record は挿した直後に
-1 プロセスで最後まで通す使い方を想定しています）。
+機器の癖:
 
-未確認: 長時間の連続録画（ECM の追随含む）、GV-MVP/FZ 実機、1seg だけを取り出す方法。
+- **1 回の電源投入 = 1 セッション**。正規の終了処理でセッションを
+  解放すると、機器は健全な IDLE のまま残るが、その電源サイクル内
+  では再認証できない（CER_START が status 1 で拒否される。再武装
+  コマンドは存在しないことを純正ドライバの解析で確認済み）。
+  次の録画の前に機器を抜き挿ししてください
+- 終了処理をせずにプロセスが終わると、残ったセッションが数分
+  以内にハングして STATE が `0xFFFF` になります。USB バス
+  リセットでは復旧せず、健全な状態から実行しても悪化します。
+  復旧は抜き挿しのみです
+
+未確認: FZ-LO の 30 分録画（180 秒まで確認済み）、GV-MVP/FZ 実機、
+1seg だけを取り出す方法、周期対の標準動作への組み込み。
 
 ## ライセンス
 
