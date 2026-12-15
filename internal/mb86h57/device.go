@@ -30,12 +30,13 @@ const (
 	reqAPICmd = 0xB8
 	reqI2C    = 0xBD
 
-	regState     = 0x82008
-	regIRQStatus = 0x90074
-	regIRQEnable = 0x90078
-	regBootTrig  = 0x90070
-	regSecure    = 0x83000
-	regWindow    = 0x80000
+	regState      = 0x82008
+	regIRQStatus  = 0x90074
+	regIRQEnable  = 0x90078
+	regIRQ2Enable = 0x901b4
+	regBootTrig   = 0x90070
+	regSecure     = 0x83000
+	regWindow     = 0x80000
 
 	i2cIndex = 0x1800
 )
@@ -352,6 +353,60 @@ func (d *Device) releaseLog(kind, index uint32) {
 	d.logf("shutdown: release (%d, %d) status 0x%08x", kind, index, status)
 }
 
+// interruptSetup は公式ドライバ (gvmvpfz.sys の割り込み
+// 設定関数) がセッション開始時に行う割り込みコントローラ
+// の初期設定を再現する:
+//
+//   - 滞留 EP3 メッセージを 1 件読み捨て、API コマンド
+//     [00,00,03,00,00,00] を送って ACK を確認する
+//   - 0x90078 ← 0x0000、0x90074 ← 0x0FFC、0x901b4 ← 0、
+//     0x901b0 ← 0xF3FE、0x90078 ← 0x0FF4 の順に書く
+//   - 0x901b4 のビット 2〜9 を 1 つずつ立てる
+//
+// recgvmvpfz は従来 0x90078 へ {08 04} を書くだけで、
+// 第 2 バンク (0x901b0 / 0x901b4) を一切触っていなかった。
+// ストリーム停止の遷移がこのバンクの設定に依存する可能
+// 性を検証するための実装。失敗しても認証は続行する。
+func (d *Device) interruptSetup() {
+	_ = d.GetAck(200)
+	if err := d.APICmd([6]byte{0x00, 0x00, 0x03, 0x00, 0x00, 0x00}); err != nil {
+		d.logf("interrupt setup: [03] コマンド送信失敗: %v", err)
+	} else if ack := d.GetAck(500); ack != nil {
+		d.logf("interrupt setup: [03] ACK % x", ack)
+	} else {
+		d.logf("interrupt setup: [03] ACK なし")
+	}
+	writes := []struct {
+		reg  uint32
+		data []byte
+	}{
+		{regIRQEnable, []byte{0x00, 0x00}},
+		{regIRQStatus, []byte{0x0F, 0xFC}},
+		{regIRQ2Enable, []byte{0x00, 0x00}},
+		{regStat901B0, []byte{0xF3, 0xFE}},
+		{regIRQEnable, []byte{0x0F, 0xF4}},
+	}
+	for _, w := range writes {
+		if err := d.RegWrite(w.reg, w.data); err != nil {
+			d.logf("interrupt setup: 0x%05x 書き込み失敗: %v", w.reg, err)
+		}
+	}
+	for bit := uint(2); bit <= 9; bit++ {
+		v, err := d.RegRead(regIRQ2Enable, 2)
+		if err != nil || len(v) < 2 {
+			d.logf("interrupt setup: 0x901b4 読み失敗: %v", err)
+			return
+		}
+		cur := uint16(v[0])<<8 | uint16(v[1])
+		cur |= 1 << bit
+		if err := d.RegWrite(regIRQ2Enable, []byte{byte(cur >> 8), byte(cur)}); err != nil {
+			d.logf("interrupt setup: 0x901b4 書き込み失敗: %v", err)
+			return
+		}
+	}
+	d.logf("interrupt setup: 完了")
+}
+
 // apiStep は API コマンドを 1 つ送り、公式ドライバの停止
 // 手順で観測される割り込みの片付けを行う: コマンド直後に
 // IRQ_STATUS へ 0x0008 を書き戻してクリアし、STATE が目標値
@@ -419,6 +474,11 @@ func (d *Device) Shutdown() {
 		}
 		d.releaseLog(3, 2)
 		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}, 0x0004, "停止 (サブ 0x04)")
+		// 公式アプリは停止ステップの後に第 2 バンク
+		// (0x901b0) へ 0x0040 を書く（両キャプチャで確認）。
+		if err := d.RegWrite(regStat901B0, []byte{0x00, 0x40}); err != nil {
+			d.logf("shutdown: 0x901b0 へ 0x0040 書き込み失敗: %v", err)
+		}
 		// 公式キャプチャ（scan / rec1 / rec2）では最終終了時の
 		// 0x04 → 0x01 の間隔が約 2 秒ある。
 		time.Sleep(2 * time.Second)

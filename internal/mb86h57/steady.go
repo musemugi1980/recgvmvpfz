@@ -101,6 +101,11 @@ func (d *Device) PollStatus() (uint16, uint32, error) {
 			return irq, ctr, err
 		}
 	}
+	// 公式アプリはポーリング周期ごとに第 2 バンク
+	// (0x901b0) へ 0x0004 を書く（キャプチャで確認）。
+	// 読み値は常に 0 で、ビット 2 のクリアストローブと
+	// みられる。
+	_ = d.RegWrite(regStat901B0, []byte{0x00, 0x04})
 	return irq, ctr, nil
 }
 

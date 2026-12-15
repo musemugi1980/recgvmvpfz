@@ -64,9 +64,7 @@ func deriveSessionKey(decoded []byte, password []byte) (challengeHash, key []byt
 // 行い、セッション鍵を Device に持たせる。STATE が 0x0010（Secure）
 // の機器に対して呼ぶ。
 func (d *Device) Authenticate() error {
-	if err := d.RegWrite(regIRQEnable, []byte{0x08, 0x04}); err != nil {
-		return err
-	}
+	d.interruptSetup()
 	resp, err := d.sendSecureCommand(0x01010000, buildSecureCmd(0x01010000, 8, driverVersion))
 	if err != nil {
 		return err
