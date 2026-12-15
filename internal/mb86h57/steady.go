@@ -72,8 +72,10 @@ func (d *Device) RegisterPIDFilter() error {
 
 // PollStatus は純正の定常状態 (b) の 1 サイクル分:
 // 溜まっている割り込みメッセージを受け、IRQ と状態レジスタ群
-// （0x901b0 / 0x90198 / 0x82002 / 0x82010）を読み、IRQ ビット
-// 0x0020 が立っていればそのビットだけをクリアする。
+// （0x901b0 / 0x90198 / 0x82002 / 0x82010）を読み、読めた IRQ
+// ビットをそのまま書き戻してクリアする（公式キャプチャでは
+// 読み値とクリア値が常時一致する。0x0020 だけ消すと 0x0604 が
+// ラッチしたまま残り、STATE が受信中を表す 0x0002 へ進まない）。
 // 戻り値は IRQ 値と 0x82010 のカウンタ値（経過表示用）。
 func (d *Device) PollStatus() (uint16, uint32, error) {
 	_ = d.GetAck(2)
@@ -94,8 +96,8 @@ func (d *Device) PollStatus() (uint16, uint32, error) {
 	if len(b) >= 4 {
 		ctr = binary.LittleEndian.Uint32(b)
 	}
-	if irq&0x0020 != 0 {
-		if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x20}); err != nil {
+	if irq != 0 {
+		if err := d.RegWrite(regIRQStatus, []byte{byte(irq >> 8), byte(irq)}); err != nil {
 			return irq, ctr, err
 		}
 	}

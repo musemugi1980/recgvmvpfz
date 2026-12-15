@@ -366,18 +366,42 @@ func (d *Device) Shutdown() {
 		return
 	}
 	switch st {
-	case 0x0001:
+	case 0x0001, 0x0002:
+		// 公式の終了処理は受信中 STATE 0x0002 から始まる。
+		// こちらは IRQ の未クリアビットが残ると 0x0001 のまま
+		// 受信が続くことがあり、その状態で停止ステップを送ると
+		// 0x0002 に張り付いて IDLE へ戻れなかった（実機確認）。
+		// 先に IRQ を全クリアして状態機械を進めてから止める。
+		if st == 0x0001 {
+			if err := d.ClearAllInterrupts(); err != nil {
+				d.logf("shutdown: IRQ 全クリア失敗: %v", err)
+			}
+			time.Sleep(200 * time.Millisecond)
+			if st2, err := d.ReadState(); err == nil {
+				d.logf("shutdown: IRQ 全クリア後の STATE 0x%04x", st2)
+			}
+		}
 		d.releaseLog(3, 2)
 		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}); err != nil {
 			d.logf("shutdown: 停止 (サブ 0x04) 失敗: %v", err)
 			return
 		}
 		d.waitStateChange(5, 2000)
+		if st2, err := d.ReadState(); err == nil {
+			d.logf("shutdown: サブ 0x04 後の STATE 0x%04x", st2)
+		}
+		// 公式キャプチャ（scan / rec1 / rec2）では 0x04 → 0x01
+		// の間隔が常時約 2 秒ある。詰めて送ると 0x0002 に
+		// 戻って IDLE コマンドを受け付けなかった（実機確認）。
+		time.Sleep(2 * time.Second)
 		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}); err != nil {
 			d.logf("shutdown: 停止 (サブ 0x01) 失敗: %v", err)
 			return
 		}
 		d.waitStateChange(5, 2000)
+		if st2, err := d.ReadState(); err == nil {
+			d.logf("shutdown: サブ 0x01 後の STATE 0x%04x", st2)
+		}
 		if _, err := d.GoIdle(); err != nil {
 			d.logf("shutdown: IDLE へ戻れない: %v", err)
 			return
