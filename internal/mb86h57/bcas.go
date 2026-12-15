@@ -136,6 +136,23 @@ func (d *Device) RetainSecureEP() error {
 	return d.retainSecureEP()
 }
 
+// send0402 はセキュアコマンド 0x04020200 を送る。
+// パラメータなしで、公式フローでは retainSecureEP の前後や
+// B-CAS 中継コマンドの前に現れる（応答は paramCount 4、
+// 16 バイトのトークン）。cmdId に 0x400 ビットは無いが、
+// 応答領域は 0x02010200 と同様に暗号化されている前提で
+// 復号する（status と paramCount は平文領域なので影響
+// しない）。
+func (d *Device) send0402() {
+	out, err := d.sendSecureCommandMode(0x04020200, buildSecureCmd(0x04020200, 0, nil), false, true)
+	if err != nil {
+		d.logf("04020200 送信失敗: %v", err)
+		return
+	}
+	_, status, paramCount := decodeSecureResponse(out)
+	d.logf("04020200: status 0x%08x, paramCount %d", status, paramCount)
+}
+
 // retainSecureEP は Contents Key を取得して Device に持たせる。
 func (d *Device) retainSecureEP() error {
 	params := make([]byte, 12)
@@ -209,8 +226,16 @@ func (d *Device) InitBCAS() (*CardInfo, error) {
 		d.logf("IDI response: %v", err)
 	}
 
+	// 公式フローでは retainSecureEP の前後にセキュア
+	// コマンド 0x04020200 を挟む（scan / rec2 両キャプチャ
+	// で確認）。従来は挟んでおらず、終了時の解放 (3, 2) が
+	// 公式では status 0 のところ status 2 になっていた。
+	// 停止遷移の前提になっている可能性を検証するため再現
+	// する（失敗しても初期化は続行する）。
+	d.send0402()
 	if err := d.retainSecureEP(); err != nil {
 		return nil, err
 	}
+	d.send0402()
 	return info, nil
 }
