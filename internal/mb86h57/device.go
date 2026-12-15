@@ -420,30 +420,46 @@ func (d *Device) apiStep(cmd [6]byte, want uint16, name string) {
 		d.logf("shutdown: %s 送信失敗: %v", name, err)
 		return
 	}
-	if ack := d.GetAck(500); ack != nil {
-		d.logf("shutdown: %s ACK % x", name, ack)
-	} else {
+	// 公式ドライバの EP3 ポンプは、メッセージに反応して
+	// 割り込みビットを書き戻す: ACK (0x10) には 0x0008、
+	// STATE_CHANGE (0x20) には 0x0004。キャプチャでは
+	// ACK → 0x0008 書き戻し → STATE_CHANGE → 0x0004
+	// 書き戻しの順で、状態遷移はこの反応の中で完了する。
+	// こちらは v4〜v7 まで「遷移を確認してから 0x0004 を
+	// 書き戻す」順序だったため、遷移が書き戻し待ちに
+	// なっているとデッドロックする。ACK と STATE_CHANGE
+	// の両方が揃うまで EP3 を読みながら反応し続ける。
+	ackSeen, changeSeen := false, false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && !(ackSeen && changeSeen) {
+		msg := d.GetAck(200)
+		if msg == nil {
+			continue
+		}
+		switch {
+		case len(msg) >= 6 && msg[0] == 0x10 && msg[4] == cmd[2]:
+			d.logf("shutdown: %s ACK % x", name, msg)
+			ackSeen = true
+			_ = d.RegWrite(regIRQStatus, []byte{0x00, 0x08})
+		case msg[0] == 0x20:
+			changeSeen = true
+			_ = d.RegWrite(regIRQStatus, []byte{0x00, 0x04})
+		default:
+			// 周期コマンド対など他コマンドの ACK。公式の
+			// ポンプも割り込みの書き戻し自体は行う。
+			_ = d.RegWrite(regIRQStatus, []byte{0x00, 0x08})
+		}
+	}
+	if !ackSeen {
 		d.logf("shutdown: %s ACK なし", name)
 	}
-	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x08}); err != nil {
-		d.logf("shutdown: %s IRQ 0x0008 クリア失敗: %v", name, err)
+	if !changeSeen {
+		d.logf("shutdown: %s STATE_CHANGE なし", name)
 	}
-	var st uint16
-	for i := 0; i < 20; i++ {
-		var err error
-		st, err = d.ReadState()
-		if err != nil {
-			d.logf("shutdown: %s STATE が読めない: %v", name, err)
-			return
-		}
-		if st == want {
-			break
-		}
-		time.Sleep(100 * time.Millisecond)
-	}
-	d.logf("shutdown: %s 後の STATE 0x%04x（目標 0x%04x）", name, st, want)
-	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x04}); err != nil {
-		d.logf("shutdown: %s IRQ 0x0004 クリア失敗: %v", name, err)
+	if st, err := d.ReadState(); err == nil {
+		d.logf("shutdown: %s 後の STATE 0x%04x（目標 0x%04x）", name, st, want)
+	} else {
+		d.logf("shutdown: %s STATE が読めない: %v", name, err)
 	}
 }
 
