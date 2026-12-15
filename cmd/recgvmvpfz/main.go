@@ -43,10 +43,11 @@ record のフラグ:
 `
 
 type commonFlags struct {
-	device string
-	idleFW string
-	trcFW  string
-	debug  bool
+	device       string
+	idleFW       string
+	trcFW        string
+	debug        bool
+	skipIntSetup bool
 }
 
 func addCommon(fs *flag.FlagSet) *commonFlags {
@@ -55,6 +56,7 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.idleFW, "idle-fw", "", "idle ファームウェアの場所")
 	fs.StringVar(&c.trcFW, "trc-fw", "", "trc ファームウェアの場所")
 	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
+	fs.BoolVar(&c.skipIntSetup, "skip-interrupt-setup", false, "診断用: 認証前の割り込み一括設定を送らない")
 	return c
 }
 
@@ -95,6 +97,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*usbfs.Devi
 		return nil, nil, err
 	}
 	dev := mb86h57.New(raw, profile)
+	dev.SkipInterruptSetup = c.skipIntSetup
 	if eps, err := usbfs.ReadEndpoints(path); err == nil {
 		dev.ApplyEndpoints(eps)
 	}

@@ -70,6 +70,12 @@ type Device struct {
 
 	// Logf は途中経過の出力先（nil なら何も出さない）。
 	Logf func(format string, args ...any)
+
+	// SkipInterruptSetup は診断用: true なら Authenticate の
+	// 冒頭の割り込み一括設定 (interruptSetup) を送らない。
+	// 解放済み IDLE からの再認証が CER_START で弾かれる原因が
+	// 解放そのものか、一括設定の再送か、を切り分けるために使う。
+	SkipInterruptSetup bool
 }
 
 func (d *Device) logf(format string, args ...any) {
@@ -463,13 +469,16 @@ func (d *Device) apiStep(cmd [6]byte, want uint16, name string) {
 	}
 }
 
-// Shutdown は公式ソフトの終了処理を真似て、2 段階停止
+// Shutdown は公式ソフトの終了処理を真似てセッションを閉じる。
+// 前提として、呼び出し側は受信ストリームを回したまま呼ぶこと:
+// ホストが EP1 を読むのを止めてから停止コマンドを送ると、
+// 機器側 DMA が詰まって状態遷移が完了しない（v1〜v8 で実証、
+// v9 で解消）。
+// TRC 状態（0x0001）なら、まず (3, 2) を解放し、2 段階停止
 // （0x05 のサブ 0x04 → 0x01）と IDLE コマンドで 0x0011 へ
-// 戻す。セキュアリソースの解放は送らない（理由は関数末尾
-// のコメント参照）。前提として、呼び出し側は受信ストリーム
-// を回したまま呼ぶこと: ホストが EP1 を読むのを止めてから
-// 停止コマンドを送ると、機器側 DMA が詰まって状態遷移が
-// 完了しない（v1〜v8 で実証、v9 で解消）。
+// 戻してから、(3, 1) と (9, 0) を解放する。IDLE 状態なら
+// 解放だけを行う。公式の中継系コマンド（0x06 ファミリや
+// 0x04020200）は中継セッションを開いていないので送らない。
 // 終了処理の失敗で呼び出し側の結果は変えない（ログのみ）。
 func (d *Device) Shutdown() {
 	st, err := d.ReadState()
@@ -493,6 +502,7 @@ func (d *Device) Shutdown() {
 				d.logf("shutdown: IRQ 全クリア後の STATE 0x%04x", st2)
 			}
 		}
+		d.releaseLog(3, 2)
 		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}, 0x0004, "停止 (サブ 0x04)")
 		// 公式アプリは停止ステップの後に第 2 バンク
 		// (0x901b0) へ 0x0040 を書く（両キャプチャで確認）。
@@ -505,21 +515,13 @@ func (d *Device) Shutdown() {
 		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}, 0x0001, "停止 (サブ 0x01)")
 		d.apiStep([6]byte{0x00, 0x00, 0x01, 0x00, 0x00, 0x00}, 0x0011, "IDLE コマンド")
 	case 0x0011:
-		// 既に IDLE。そのまま終わる。
+		// そのまま解放へ進む。
 	default:
 		d.logf("shutdown: 想定外の STATE 0x%04x なので何もしない", st)
 		return
 	}
-	// セキュアリソースの解放 (07030400) はあえて送らない。
-	// 公式アプリの終了では (3, 2) / (3, 1) / (9, 0) の解放が
-	// 中継セッション (0x06 ファミリ) の後始末と対になって
-	// おり、こちらにはそのセッションが無いため (3, 2) と
-	// (9, 0) は失敗する。さらに (3, 1) の解放が成功すると
-	// セキュアエンジンが閉じ、残った IDLE からは再認証
-	// できなくなる (CER_START status 1、v9 フェーズ 2 で
-	// 実証)。解放せずに IDLE で残せば、次のプロセスが
-	// その場で再認証して再開できる (Python プローブ時代に
-	// プロセスを跨いで認証し直せたのと同じ形)。
+	d.releaseLog(3, 1)
+	d.releaseLog(9, 0)
 }
 
 // ContentsKey は retainSecureEP で得た Contents Key（未取得なら nil）。
