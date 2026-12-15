@@ -352,6 +352,42 @@ func (d *Device) releaseLog(kind, index uint32) {
 	d.logf("shutdown: release (%d, %d) status 0x%08x", kind, index, status)
 }
 
+// apiStep は API コマンドを 1 つ送り、公式ドライバの停止
+// 手順で観測される割り込みの片付けを行う: コマンド直後に
+// IRQ_STATUS へ 0x0008 を書き戻してクリアし、STATE が目標値
+// へ遷移するのを確認してから 0x0004 をクリアする。
+// waitStateChange で EP3 を読むだけでは状態機械が進まな
+// かった（実機確認: サブ 0x04 を送っても STATE 0x0002 の
+// まま）ため、この書き戻しが遷移の引き金とみられる。
+// 結果はログに出すだけで、失敗しても呼び出し側は続行する。
+func (d *Device) apiStep(cmd [6]byte, want uint16, name string) {
+	if err := d.APICmd(cmd); err != nil {
+		d.logf("shutdown: %s 送信失敗: %v", name, err)
+		return
+	}
+	_ = d.GetAck(500)
+	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x08}); err != nil {
+		d.logf("shutdown: %s IRQ 0x0008 クリア失敗: %v", name, err)
+	}
+	var st uint16
+	for i := 0; i < 20; i++ {
+		var err error
+		st, err = d.ReadState()
+		if err != nil {
+			d.logf("shutdown: %s STATE が読めない: %v", name, err)
+			return
+		}
+		if st == want {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	d.logf("shutdown: %s 後の STATE 0x%04x（目標 0x%04x）", name, st, want)
+	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x04}); err != nil {
+		d.logf("shutdown: %s IRQ 0x0004 クリア失敗: %v", name, err)
+	}
+}
+
 // Shutdown は公式ソフトの終了処理を真似てセッションを閉じる。
 // TRC 状態（0x0001）なら、まず (3, 2) を解放し、2 段階停止
 // （0x05 のサブ 0x04 → 0x01）と IDLE コマンドで 0x0011 へ
@@ -382,30 +418,12 @@ func (d *Device) Shutdown() {
 			}
 		}
 		d.releaseLog(3, 2)
-		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}); err != nil {
-			d.logf("shutdown: 停止 (サブ 0x04) 失敗: %v", err)
-			return
-		}
-		d.waitStateChange(5, 2000)
-		if st2, err := d.ReadState(); err == nil {
-			d.logf("shutdown: サブ 0x04 後の STATE 0x%04x", st2)
-		}
-		// 公式キャプチャ（scan / rec1 / rec2）では 0x04 → 0x01
-		// の間隔が常時約 2 秒ある。詰めて送ると 0x0002 に
-		// 戻って IDLE コマンドを受け付けなかった（実機確認）。
+		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}, 0x0004, "停止 (サブ 0x04)")
+		// 公式キャプチャ（scan / rec1 / rec2）では最終終了時の
+		// 0x04 → 0x01 の間隔が約 2 秒ある。
 		time.Sleep(2 * time.Second)
-		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}); err != nil {
-			d.logf("shutdown: 停止 (サブ 0x01) 失敗: %v", err)
-			return
-		}
-		d.waitStateChange(5, 2000)
-		if st2, err := d.ReadState(); err == nil {
-			d.logf("shutdown: サブ 0x01 後の STATE 0x%04x", st2)
-		}
-		if _, err := d.GoIdle(); err != nil {
-			d.logf("shutdown: IDLE へ戻れない: %v", err)
-			return
-		}
+		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}, 0x0001, "停止 (サブ 0x01)")
+		d.apiStep([6]byte{0x00, 0x00, 0x01, 0x00, 0x00, 0x00}, 0x0011, "IDLE コマンド")
 	case 0x0011:
 		// そのまま解放へ進む。
 	default:
