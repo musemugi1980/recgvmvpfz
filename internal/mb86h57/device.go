@@ -17,6 +17,7 @@ package mb86h57
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"recgvmvpfz/internal/usbfs"
@@ -55,6 +56,11 @@ type Device struct {
 	seq         byte
 	sessionKey  []byte // Secure Auth で導出した AES 鍵
 	contentsKey []byte // retainSecureEP で得た Contents Key
+
+	// secureMu はセキュア窓（0x83000）の利用を直列化する。
+	// 周期コマンド対を別 goroutine から送るため、認証や
+	// retainSecureEP と窓書き込みが交錯しないようにする。
+	secureMu sync.Mutex
 
 	// Logf は途中経過の出力先（nil なら何も出さない）。
 	Logf func(format string, args ...any)
@@ -129,6 +135,19 @@ func (d *Device) ReadState() (uint16, error) {
 		return 0, errors.New("STATE の読みが短い")
 	}
 	return uint16(b[0])<<8 | uint16(b[1]), nil
+}
+
+// ClearAllInterrupts は IRQ_STATUS に全クリアマスク（07 FC）を
+// 書く。wanimochi-tv が状態遷移のたびに行う操作。診断用。
+func (d *Device) ClearAllInterrupts() error {
+	return d.RegWrite(regIRQStatus, []byte{0x07, 0xFC})
+}
+
+// SendStartNoAck は START コマンドだけを送る（ACK は読まない）。
+// 受信中の割り込み読みは usbfs の URB 回収が競合するため、
+// keep-alive 候補の検証はこの形で行う。診断用。
+func (d *Device) SendStartNoAck() error {
+	return d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x02})
 }
 
 // ReadIRQStatus は IRQ_STATUS レジスタ（2 バイト）を返す。診断用。

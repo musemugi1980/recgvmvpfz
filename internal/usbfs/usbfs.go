@@ -22,6 +22,7 @@ import (
 	"sort"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -153,6 +154,77 @@ type Device struct {
 	path    string
 	fd      int
 	claimed []uint32
+
+	// URB の完了は reaper が一手に回収して、登録した待ち手に配る。
+	// REAPURB は fd 単位でどれか 1 つの完了を返すため、回収する
+	// 側が複数いると互いの完了を取り合ってしまう。回収を 1 本化
+	// することで、バルク受信中でも単発転送（割り込み読み等）が
+	// 安全に使える。
+	reapMu   sync.Mutex
+	waiters  map[uintptr]chan<- uintptr
+	reaperOn bool
+}
+
+// ensureReaper は完了回収の goroutine を（まだなら）始める。
+func (d *Device) ensureReaper() {
+	d.reapMu.Lock()
+	defer d.reapMu.Unlock()
+	if d.reaperOn {
+		return
+	}
+	if d.waiters == nil {
+		d.waiters = make(map[uintptr]chan<- uintptr)
+	}
+	d.reaperOn = true
+	go d.reapLoop()
+}
+
+// reapLoop は終わった URB を回収し続け、登録された待ち手に知らせる。
+func (d *Device) reapLoop() {
+	for {
+		var addr uintptr
+		_, err := ioctl(d.fd, ioctlReapURBND, uintptr(unsafe.Pointer(&addr)))
+		if err != nil {
+			if err == syscall.EBADF {
+				return // 機器が閉じられた
+			}
+			time.Sleep(time.Millisecond)
+			continue
+		}
+		d.reapMu.Lock()
+		ch, ok := d.waiters[addr]
+		if ok {
+			delete(d.waiters, addr)
+		}
+		d.reapMu.Unlock()
+		if ok {
+			ch <- addr // 入れ物は完了 1 回ぶんあり、必ず入る
+		}
+		// 登録のない完了は読み捨てる（破棄の遅れなど）。
+	}
+}
+
+// registerWaiter は addr の URB の完了通知先を登録する。
+// 戻り値のチャネルに、完了した URB のアドレスが 1 回だけ届く。
+func (d *Device) registerWaiter(addr uintptr) chan uintptr {
+	ch := make(chan uintptr, 1)
+	d.registerWaiterTo(addr, ch)
+	return ch
+}
+
+// registerWaiterTo は既存のチャネルを addr の完了通知先にする。
+func (d *Device) registerWaiterTo(addr uintptr, ch chan<- uintptr) {
+	d.ensureReaper()
+	d.reapMu.Lock()
+	d.waiters[addr] = ch
+	d.reapMu.Unlock()
+}
+
+// unregisterWaiter は完了を待たずに登録を取り消す（最終手段用）。
+func (d *Device) unregisterWaiter(addr uintptr) {
+	d.reapMu.Lock()
+	delete(d.waiters, addr)
+	d.reapMu.Unlock()
 }
 
 // Open は機器ファイルを読み書きで開く。

@@ -30,6 +30,11 @@ type CardInfo struct {
 	CardID    uint64
 }
 
+// ReadBCASState は BCAS_STATE レジスタ（2 バイト）をそのまま返す。診断用。
+func (d *Device) ReadBCASState() ([]byte, error) {
+	return d.RegRead(regBCASState, 2)
+}
+
 func (d *Device) bcasState() (nibble byte, length int, err error) {
 	st, err := d.RegRead(regBCASState, 2)
 	if err != nil {
@@ -122,6 +127,13 @@ func (d *Device) GetBCASResponse() ([]byte, error) {
 		return plain[4:], nil
 	}
 	return plain, nil
+}
+
+// RetainSecureEP は retainSecureEP を受信中に呼び直すための
+// 公開ラッパ。診断用（成功すると Contents Key が新しいものに
+// なるため、進行中の復号は合わなくなる）。
+func (d *Device) RetainSecureEP() error {
+	return d.retainSecureEP()
 }
 
 // retainSecureEP は Contents Key を取得して Device に持たせる。

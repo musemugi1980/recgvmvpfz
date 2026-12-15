@@ -60,31 +60,27 @@ func (d *Device) oneShot(typ, endpoint uint8, data []byte, timeoutMS uint32) (in
 	if endpoint&0x80 == 0 {
 		copy(memory[urbSize:], data)
 	}
-	if _, err := ioctl(d.fd, ioctlSubmitURB, uintptr(unsafe.Pointer(u))); err != nil {
+	addr := uintptr(unsafe.Pointer(u))
+	ch := d.registerWaiter(addr)
+	if _, err := ioctl(d.fd, ioctlSubmitURB, addr); err != nil {
+		d.unregisterWaiter(addr)
 		return 0, fmt.Errorf("URB を投げられない: %w", err)
 	}
-	deadline := time.Now().Add(time.Duration(timeoutMS) * time.Millisecond)
-	for {
-		var addr uintptr
-		_, err := ioctl(d.fd, ioctlReapURBND, uintptr(unsafe.Pointer(&addr)))
-		if err == nil && addr == uintptr(unsafe.Pointer(u)) {
-			break
+	timer := time.NewTimer(time.Duration(timeoutMS) * time.Millisecond)
+	select {
+	case <-ch:
+		timer.Stop()
+	case <-timer.C:
+		_, _ = ioctl(d.fd, ioctlDiscardURB, addr)
+		// 破棄した URB の完了は reaper が届けてくれる。少しだけ
+		// 待って登録を消費し、来なければ取り消す。
+		select {
+		case <-ch:
+		case <-time.After(500 * time.Millisecond):
+			d.unregisterWaiter(addr)
 		}
-		if time.Now().After(deadline) {
-			_, _ = ioctl(d.fd, ioctlDiscardURB, uintptr(unsafe.Pointer(u)))
-			// 破棄した URB の回収は上限付きで待つ（無期限には待たない）。
-			giveUp := time.Now().Add(500 * time.Millisecond)
-			for time.Now().Before(giveUp) {
-				var got uintptr
-				if _, err := ioctl(d.fd, ioctlReapURBND, uintptr(unsafe.Pointer(&got))); err == nil {
-					break
-				}
-				time.Sleep(time.Millisecond)
-			}
-			runtime.KeepAlive(memory)
-			return 0, ErrTimeout
-		}
-		time.Sleep(time.Millisecond)
+		runtime.KeepAlive(memory)
+		return 0, ErrTimeout
 	}
 	runtime.KeepAlive(memory)
 	if u.status != 0 {

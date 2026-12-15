@@ -128,8 +128,11 @@ func aesCBC(key, data []byte, encrypt bool) []byte {
 }
 
 // sendSecureCommand は input（buildSecureCmd の出力）を送り、
-// 応答の 512 バイト（復号済み）を返す。
+// 応答の 512 バイト（復号済み）を返す。セキュア窓は共有資源
+// なので、呼び出し全体を secureMu で直列化する。
 func (d *Device) sendSecureCommand(cmdID uint32, input []byte) ([]byte, error) {
+	d.secureMu.Lock()
+	defer d.secureMu.Unlock()
 	buf := append([]byte(nil), input...)
 	encrypted := cmdID&0x400 != 0 && d.sessionKey != nil
 	if encrypted {

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -228,6 +229,38 @@ func cmdCard(args []string) error {
 	return nil
 }
 
+// startPeriodicPair は純正の周期セキュアコマンド対を、開始
+// 直後と以後 31 秒周期で送り続ける goroutine を起こす。
+// 戻り値の関数を呼ぶと止まる。各回の status は stderr に出す。
+func startPeriodicPair(dev *mb86h57.Device) (stop func()) {
+	done := make(chan struct{})
+	started := time.Now()
+	go func() {
+		fire := func() {
+			_, status1, status2, err := dev.PeriodicSecure()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "keepalive periodic +%s: 失敗: %v\n",
+					time.Since(started).Round(time.Second), err)
+			} else {
+				fmt.Fprintf(os.Stderr, "keepalive periodic +%s: status 0x%08x / 0x%08x\n",
+					time.Since(started).Round(time.Second), status1, status2)
+			}
+		}
+		fire()
+		tick := time.NewTicker(31 * time.Second)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				fire()
+			case <-done:
+				return
+			}
+		}
+	}()
+	return func() { close(done) }
+}
+
 func cmdRecord(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ExitOnError)
 	c := addCommon(fs)
@@ -235,9 +268,20 @@ func cmdRecord(args []string) error {
 	outPath := fs.String("out", "-", "出力先ファイル")
 	duration := fs.Int("duration", 0, "録画秒数（0 なら Ctrl-C まで）")
 	rawTS := fs.Bool("raw", false, "復号しない")
+	pauseBeforeTRC := fs.Int("pause-before-trc", 0, "診断用: 選局後、TRC 投入前に待つ秒数（5 秒ごとに STATE を表示）")
+	pauseAfterTRC := fs.Int("pause-after-trc", 0, "診断用: TRC 投入後、START 前に待つ秒数（5 秒ごとに STATE を表示）")
+	keepalive := fs.String("keepalive", "", "診断用: 受信中に定期的に行う操作（start / bcas / bcresp / irqclear / secure1 / poll / periodic、カンマで複数指定可）")
+	keepaliveInterval := fs.Int("keepalive-interval", 20, "診断用: --keepalive の間隔（秒。poll は 58ms、periodic は 31 秒で固定）")
+	pidFilter := fs.Bool("pid-filter", false, "診断用: START 直後に純正と同じ PID フィルタ登録（ch27 の 42 件）を行う")
 	fs.Parse(args)
 	if *channel <= 0 {
 		return fmt.Errorf("--channel が必要です")
+	}
+	kaModes := map[string]bool{}
+	for _, m := range strings.Split(*keepalive, ",") {
+		if m = strings.TrimSpace(m); m != "" {
+			kaModes[m] = true
+		}
 	}
 	raw, dev, err := openDevice(c)
 	if err != nil {
@@ -249,6 +293,14 @@ func cmdRecord(args []string) error {
 	defer raw.Close()
 	if err := bootToIdle(dev, c); err != nil {
 		return err
+	}
+	if kaModes["periodic"] {
+		// 診断: 純正の定常状態 (c) はアプリ起動直後から回って
+		// いて、TRC 投入より前に周期が確立している。こちらも
+		// IDLE 到達直後からコマンド対を 31 秒周期で送り続ける
+		// （セキュア窓の競合は Device 側で直列化される）。
+		stopPeriodic := startPeriodicPair(dev)
+		defer stopPeriodic()
 	}
 	if _, err := dev.InitBCAS(); err != nil {
 		return err
@@ -270,12 +322,32 @@ func cmdRecord(args []string) error {
 	if !locked {
 		return fmt.Errorf("ch%d にロックしない（信号強度 %d/100）", *channel, strength)
 	}
+	if *pauseBeforeTRC > 0 {
+		// 診断: ハングのタイマーがどの段から数え始めるかを
+		// 切り分けるため、選局後・TRC 投入前に STATE を見ながら待つ。
+		fmt.Fprintf(os.Stderr, "診断: TRC 投入前に %d 秒待ちます\n", *pauseBeforeTRC)
+		for waited := 0; waited < *pauseBeforeTRC; waited += 5 {
+			time.Sleep(5 * time.Second)
+			st, rerr := dev.ReadState()
+			fmt.Fprintf(os.Stderr, "診断 +%ds: STATE 0x%04x (err=%v)\n", waited+5, st, rerr)
+		}
+	}
 	trc, err := loadFirmware(c.trcFW, "gvmvpfz_trc.bin")
 	if err != nil {
 		return err
 	}
 	if _, err := dev.LoadTRC(trc); err != nil {
 		return err
+	}
+	if *pauseAfterTRC > 0 {
+		// 診断: ハングのタイマー起点が TRC 投入か START かを
+		// 切り分けるため、TRC 状態のまま STATE を見ながら待つ。
+		fmt.Fprintf(os.Stderr, "診断: START 前に %d 秒待ちます\n", *pauseAfterTRC)
+		for waited := 0; waited < *pauseAfterTRC; waited += 5 {
+			time.Sleep(5 * time.Second)
+			st, rerr := dev.ReadState()
+			fmt.Fprintf(os.Stderr, "診断 +%ds: STATE 0x%04x (err=%v)\n", waited+5, st, rerr)
+		}
 	}
 
 	var out io.Writer = os.Stdout
@@ -295,10 +367,37 @@ func cmdRecord(args []string) error {
 	if c.debug {
 		fmt.Fprintln(os.Stderr, "START コマンドを送ります")
 	}
+	if c.debug {
+		// 診断: 未使用の bulk IN (0x84) に何か出ていないか。
+		// EP1 の URB を投げる前なので回収競合はない。
+		if b, err := raw.BulkRead(0x84, 512, 300); err == nil {
+			fmt.Fprintf(os.Stderr, "診断: EP4 (TRC 後) %d バイト: % x\n", len(b), b)
+		} else {
+			fmt.Fprintf(os.Stderr, "診断: EP4 (TRC 後) 応答なし (%v)\n", err)
+		}
+	}
 	if err := dev.StartStream(); err != nil {
 		return err
 	}
 	defer dev.StopStream()
+	if *pidFilter {
+		// 診断: 純正の定常状態 (a) を再現する。START の ACK の
+		// 直後に PID フィルタ登録（0x81000 書き込み + キック）を
+		// 42 件行ってから受信を始める。
+		if err := dev.RegisterPIDFilter(); err != nil {
+			return err
+		}
+		if c.debug {
+			fmt.Fprintln(os.Stderr, "診断: PID フィルタを登録しました")
+		}
+	}
+	if c.debug {
+		if b, err := raw.BulkRead(0x84, 512, 300); err == nil {
+			fmt.Fprintf(os.Stderr, "診断: EP4 (START 後) %d バイト: % x\n", len(b), b)
+		} else {
+			fmt.Fprintf(os.Stderr, "診断: EP4 (START 後) 応答なし (%v)\n", err)
+		}
+	}
 	if c.debug {
 		fmt.Fprintln(os.Stderr, "USB ストリームを開始します")
 	}
@@ -333,9 +432,76 @@ func cmdRecord(args []string) error {
 	tick := time.NewTicker(20 * time.Second)
 	defer tick.Stop()
 	started := time.Now()
+	// 診断: keep-alive 候補は専用の間隔で打つ。どれも制御転送
+	// だけで、受信中の URB 回収と競合しない形にしてある
+	// （START は ACK を読まない）。
+	secureFired := false
+	var kaCh <-chan time.Time
+	if kaModes["start"] || kaModes["bcas"] || kaModes["bcresp"] || kaModes["irqclear"] || kaModes["secure1"] {
+		kaTick := time.NewTicker(time.Duration(*keepaliveInterval) * time.Second)
+		defer kaTick.Stop()
+		kaCh = kaTick.C
+	}
+	// 純正の定常状態 (b): 状態ポーリングを約 58ms 周期で回す。
+	var pollCh <-chan time.Time
+	if kaModes["poll"] {
+		pollTick := time.NewTicker(58 * time.Millisecond)
+		defer pollTick.Stop()
+		pollCh = pollTick.C
+	}
+	var pollCtr uint32
 loop:
 	for {
 		select {
+		case <-pollCh:
+			if _, ctr, err := dev.PollStatus(); err == nil {
+				pollCtr = ctr
+			}
+		case <-kaCh:
+			if kaModes["start"] {
+				if err := dev.SendStartNoAck(); err == nil && c.debug {
+					fmt.Fprintln(os.Stderr, "keepalive: START を再送しました")
+				}
+			}
+			if kaModes["bcas"] {
+				if b, err := dev.ReadBCASState(); err == nil && c.debug {
+					fmt.Fprintf(os.Stderr, "keepalive: BCAS_STATE % x\n", b)
+				}
+			}
+			if kaModes["irqclear"] {
+				if err := dev.ClearAllInterrupts(); err == nil && c.debug {
+					st, _ := dev.ReadState()
+					fmt.Fprintf(os.Stderr, "keepalive +%s: IRQ を全クリア（STATE 0x%04x）\n",
+						time.Since(started).Round(time.Second), st)
+				}
+			}
+			if kaModes["secure1"] {
+				// 診断: 受信開始 30 秒後に 1 回だけ retainSecureEP
+				// を呼び直す。EP3 の ACK 待ちが受信 URB の回収と
+				// 競合しうるので、結果の解釈では終了報告の
+				// ReapError の有無もあわせて見る。
+				if !secureFired && time.Since(started) >= 30*time.Second {
+					secureFired = true
+					if err := dev.RetainSecureEP(); err != nil {
+						fmt.Fprintf(os.Stderr, "keepalive: retainSecureEP 失敗: %v\n", err)
+					} else if c.debug {
+						fmt.Fprintln(os.Stderr, "keepalive: retainSecureEP を再実行しました")
+					}
+				}
+			}
+			if kaModes["bcresp"] {
+				// 応答が溜まっているときだけ読み出す（制御転送
+				// のみで URB 回収と競合しない）。
+				if b, err := dev.ReadBCASState(); err == nil && len(b) >= 1 && (b[0]>>4)&0x0F == 3 {
+					if resp, err := dev.GetBCASResponse(); err == nil && c.debug {
+						n := len(resp)
+						if n > 16 {
+							n = 16
+						}
+						fmt.Fprintf(os.Stderr, "keepalive: B-CAS 応答 %d バイト: % x\n", len(resp), resp[:n])
+					}
+				}
+			}
 		case <-tick.C:
 			if s, err := dev.SignalStrength(); err == nil {
 				strength = s
@@ -343,8 +509,12 @@ loop:
 			if c.debug {
 				st, _ := dev.ReadState()
 				irq, _ := dev.ReadIRQStatus()
-				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100、STATE 0x%04x、IRQ 0x%04x）\n",
-					time.Since(started).Round(time.Second), received, strength, st, irq)
+				extra := ""
+				if kaModes["poll"] {
+					extra = fmt.Sprintf("、0x82010 0x%08x", pollCtr)
+				}
+				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100、STATE 0x%04x、IRQ 0x%04x%s）\n",
+					time.Since(started).Round(time.Second), received, strength, st, irq, extra)
 			}
 		case chunk, ok := <-strm.Chunks:
 			if !ok {

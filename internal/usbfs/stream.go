@@ -36,6 +36,9 @@ type Stream struct {
 	// Chunks に、届いた順にデータが流れる。Stop のあとで閉じられる。
 	Chunks chan []byte
 
+	// completions には reaper から完了した URB のアドレスが届く。
+	completions chan uintptr
+
 	mu          sync.Mutex
 	stopping    bool
 	outstanding int
@@ -64,10 +67,11 @@ func (d *Device) StartStream(endpoint uint8, count, size, queue int) (*Stream, e
 	}
 	s := &Stream{
 		device: d, memory: memory, size: size, stride: urbSize,
-		urbs:   make([]*urb, count),
-		byAddr: make(map[uintptr]int, count),
-		Chunks: make(chan []byte, queue),
-		done:   make(chan struct{}),
+		urbs:        make([]*urb, count),
+		byAddr:      make(map[uintptr]int, count),
+		Chunks:      make(chan []byte, queue),
+		completions: make(chan uintptr, count*2),
+		done:        make(chan struct{}),
 	}
 	buffers := count * urbSize
 	for i := range count {
@@ -88,10 +92,15 @@ func (d *Device) StartStream(endpoint uint8, count, size, queue int) (*Stream, e
 			s.mu.Unlock()
 			s.discardAll()
 			for s.outstanding > 0 {
-				if _, ok := s.reap(); !ok {
-					break
+				select {
+				case <-s.completions:
+					s.outstanding--
+				case <-time.After(2 * time.Second):
+					s.outstanding = 0
 				}
-				s.outstanding--
+			}
+			for _, u := range s.urbs {
+				s.device.unregisterWaiter(uintptr(unsafe.Pointer(u)))
 			}
 			_ = syscall.Munmap(memory)
 			return nil, fmt.Errorf("URB を投げられない: %w", err)
@@ -108,44 +117,14 @@ func (s *Stream) submit(i int) error {
 	u.actualLength = 0
 	u.startFrame = 0
 	u.errorCount = 0
-	_, err := ioctl(s.device.fd, ioctlSubmitURB, uintptr(unsafe.Pointer(u)))
-	return err
-}
-
-// reap は終わった URB を 1 つ待って、その番号を返す。
-// Go の os.File は fd をノンブロッキングにするので、完了した URB が
-// ないと REAPURB は即座に EAGAIN を返す。完了まで粘る（停止中は
-// 打ち切る）。
-func (s *Stream) reap() (int, bool) {
-	var giveUp time.Time
-	for {
-		var addr uintptr
-		_, err := ioctl(s.device.fd, ioctlReapURB, uintptr(unsafe.Pointer(&addr)))
-		if err == nil {
-			i, ok := s.byAddr[addr]
-			if !ok && s.ReapError == nil {
-				s.ReapError = fmt.Errorf("知らない URB が戻った: 0x%x", addr)
-			}
-			return i, ok
-		}
-		if err != syscall.EAGAIN {
-			if s.ReapError == nil {
-				s.ReapError = err
-			}
-			return 0, false
-		}
-		s.mu.Lock()
-		stopping := s.stopping
-		s.mu.Unlock()
-		if stopping {
-			if giveUp.IsZero() {
-				giveUp = time.Now().Add(2 * time.Second)
-			} else if time.Now().After(giveUp) {
-				return 0, false
-			}
-		}
-		time.Sleep(time.Millisecond)
+	addr := uintptr(unsafe.Pointer(u))
+	// 完了は reaper 経由で受け取る。投げる前に登録する。
+	s.device.registerWaiterTo(addr, s.completions)
+	if _, err := ioctl(s.device.fd, ioctlSubmitURB, addr); err != nil {
+		s.device.unregisterWaiter(addr)
+		return err
 	}
+	return nil
 }
 
 func (s *Stream) run() {
@@ -154,23 +133,38 @@ func (s *Stream) run() {
 	for {
 		s.mu.Lock()
 		left := s.outstanding
+		stopping := s.stopping
 		s.mu.Unlock()
 		if left == 0 {
 			return
 		}
-		i, ok := s.reap()
+		var addr uintptr
+		if stopping {
+			// 停止中は、破棄した URB が全部戻るのを少しだけ待つ。
+			select {
+			case addr = <-s.completions:
+			case <-time.After(2 * time.Second):
+				// 機器が抜かれたなど。もう戻らない
+				if s.ReapError == nil {
+					s.ReapError = errors.New("停止時に URB が戻らなかった")
+				}
+				s.mu.Lock()
+				s.outstanding = 0
+				s.mu.Unlock()
+				return
+			}
+		} else {
+			addr = <-s.completions
+		}
+		i, ok := s.byAddr[addr]
 		if !ok {
-			// 機器が抜かれたなど。投げたものはもう戻らない
-			s.mu.Lock()
-			s.outstanding = 0
-			s.mu.Unlock()
-			return
+			continue // reaper 経由では来ないはずだが、防御的に読み捨てる
 		}
 		u := s.urbs[i]
 		s.mu.Lock()
-		stopping := s.stopping
+		stoppingNow := s.stopping
 		s.mu.Unlock()
-		if !stopping {
+		if !stoppingNow {
 			if u.status != 0 {
 				s.Errors++
 				s.LastError = syscall.Errno(-u.status)
@@ -227,6 +221,9 @@ func (s *Stream) Stop() {
 	s.discardAll()
 	s.mu.Unlock()
 	<-s.done
+	for _, u := range s.urbs {
+		s.device.unregisterWaiter(uintptr(unsafe.Pointer(u)))
+	}
 	runtime.KeepAlive(s.urbs)
 	_ = syscall.Munmap(s.memory)
 	s.memory = nil
