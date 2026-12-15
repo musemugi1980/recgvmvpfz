@@ -420,7 +420,11 @@ func (d *Device) apiStep(cmd [6]byte, want uint16, name string) {
 		d.logf("shutdown: %s 送信失敗: %v", name, err)
 		return
 	}
-	_ = d.GetAck(500)
+	if ack := d.GetAck(500); ack != nil {
+		d.logf("shutdown: %s ACK % x", name, ack)
+	} else {
+		d.logf("shutdown: %s ACK なし", name)
+	}
 	if err := d.RegWrite(regIRQStatus, []byte{0x00, 0x08}); err != nil {
 		d.logf("shutdown: %s IRQ 0x0008 クリア失敗: %v", name, err)
 	}
