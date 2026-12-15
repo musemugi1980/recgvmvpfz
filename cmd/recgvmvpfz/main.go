@@ -226,6 +226,8 @@ func cmdCard(args []string) error {
 	}
 	fmt.Printf("カード ID: %d (0x%016x)\n", info.CardID, info.CardID)
 	fmt.Printf("Contents Key: 取得済み（%d バイト）\n", len(dev.ContentsKey()))
+	// 公式の終了処理でセッションを閉じる（IDLE からの解放）。
+	dev.Shutdown()
 	return nil
 }
 
@@ -379,7 +381,8 @@ func cmdRecord(args []string) error {
 	if err := dev.StartStream(); err != nil {
 		return err
 	}
-	defer dev.StopStream()
+	// 終了時は StopStream ではなく、関数末尾で公式の終了処理
+	// （Device.Shutdown）を呼ぶ。
 	if *pidFilter {
 		// 診断: 純正の定常状態 (a) を再現する。START の ACK の
 		// 直後に PID フィルタ登録（0x81000 書き込み + キック）を
@@ -559,6 +562,10 @@ loop:
 			fmt.Fprintf(os.Stderr, "EP3 残留 %d: % x\n", i, msg)
 		}
 	}
+	// 公式の終了処理でセッションを閉じる（2 段階停止 → IDLE
+	// → セキュアリソースの解放）。これをしないとプロセス
+	// 終了後にファームウェアが応答しなくなる（STATE 0xffff）。
+	dev.Shutdown()
 	return nil
 }
 

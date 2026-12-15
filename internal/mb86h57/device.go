@@ -15,6 +15,7 @@
 package mb86h57
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"sync"
@@ -320,6 +321,75 @@ func (d *Device) ReturnToIdle() (uint16, error) {
 func (d *Device) StopStream() {
 	_ = d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x00})
 	_ = d.GetAck(500)
+}
+
+// ReleaseSecure はセキュアコマンド 0x07030400 で、確保した
+// リソースを解放する。引数は (種別, 番号) の 2 ワードで、
+// パラメータは retainSecureEP と同じビッグエンディアン並び。
+// 公式ソフトの終了処理（実キャプチャ rec2 の解析）で使われる:
+//   - ストリーム停止前: (3, 2)
+//   - IDLE 遷移後:      (3, 1) と (9, 0)
+//
+// 応答の status を返す。
+func (d *Device) ReleaseSecure(kind, index uint32) (uint32, error) {
+	params := make([]byte, 8)
+	binary.BigEndian.PutUint32(params[0:4], kind)
+	binary.BigEndian.PutUint32(params[4:8], index)
+	out, err := d.sendSecureCommand(0x07030400, buildSecureCmd(0x07030400, 2, params))
+	if err != nil {
+		return 0, err
+	}
+	_, status, _ := decodeSecureResponse(out)
+	return status, nil
+}
+
+func (d *Device) releaseLog(kind, index uint32) {
+	status, err := d.ReleaseSecure(kind, index)
+	if err != nil {
+		d.logf("shutdown: release (%d, %d) 失敗: %v", kind, index, err)
+		return
+	}
+	d.logf("shutdown: release (%d, %d) status 0x%08x", kind, index, status)
+}
+
+// Shutdown は公式ソフトの終了処理を真似てセッションを閉じる。
+// TRC 状態（0x0001）なら、まず (3, 2) を解放し、2 段階停止
+// （0x05 のサブ 0x04 → 0x01）と IDLE コマンドで 0x0011 へ
+// 戻してから、(3, 1) と (9, 0) を解放する。IDLE 状態なら
+// 解放だけを行う。公式の中継系コマンド（0x06 ファミリや
+// 0x04020200）は中継セッションを開いていないので送らない。
+// 終了処理の失敗で呼び出し側の結果は変えない（ログのみ）。
+func (d *Device) Shutdown() {
+	st, err := d.ReadState()
+	if err != nil {
+		d.logf("shutdown: STATE が読めない: %v", err)
+		return
+	}
+	switch st {
+	case 0x0001:
+		d.releaseLog(3, 2)
+		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}); err != nil {
+			d.logf("shutdown: 停止 (サブ 0x04) 失敗: %v", err)
+			return
+		}
+		d.waitStateChange(5, 2000)
+		if err := d.APICmd([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x01}); err != nil {
+			d.logf("shutdown: 停止 (サブ 0x01) 失敗: %v", err)
+			return
+		}
+		d.waitStateChange(5, 2000)
+		if _, err := d.GoIdle(); err != nil {
+			d.logf("shutdown: IDLE へ戻れない: %v", err)
+			return
+		}
+	case 0x0011:
+		// そのまま解放へ進む。
+	default:
+		d.logf("shutdown: 想定外の STATE 0x%04x なので何もしない", st)
+		return
+	}
+	d.releaseLog(3, 1)
+	d.releaseLog(9, 0)
 }
 
 // ContentsKey は retainSecureEP で得た Contents Key（未取得なら nil）。
