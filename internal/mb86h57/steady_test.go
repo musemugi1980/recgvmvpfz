@@ -33,25 +33,35 @@ func TestPIDFilterTable(t *testing.T) {
 	}
 }
 
-func TestFreshPeriodicParams(t *testing.T) {
-	a, err := freshPeriodicParams()
+// 周期セキュアコマンド対のパラメータ導出のゴールデンテスト。
+// 実キャプチャ（fz_mtv_rec2_2、セッション鍵は実機導出と同一の
+// fef43550…）の先頭ペアを使う。このセッションではキャプチャ
+// 前に 6 回のペアが完了していたためカウンタは 7。
+func TestPeriodicParamsGolden(t *testing.T) {
+	key, err := hex.DecodeString("fef4355013e13eca50d15ed4fea9e7d8")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := freshPeriodicParams()
+	raw, err := hex.DecodeString("02010200000000000000000883bbdada" +
+		"4b7ce9c7542bddfdc5097d1f59f9b2597072d1a65941c9173aea33f3234a3e" +
+		"ecc37e5785a4b8cedb2177567a")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(a) != 20 || len(b) != 20 {
-		t.Fatalf("周期セキュアのパラメータ長 = %d / %d, want 20", len(a), len(b))
+	resp := make([]byte, 512)
+	copy(resp, raw)
+	processSecureResponse(resp, key)
+	got := periodicParams(resp, 7)
+	want, err := hex.DecodeString("eacb51b09442afa25ea5d00b8e8511dd4311b3e3")
+	if err != nil {
+		t.Fatal(err)
 	}
-	same := true
-	for i := range a {
-		if a[i] != b[i] {
-			same = false
+	if len(got) != len(want) {
+		t.Fatalf("導出パラメータ長 = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("導出パラメータ = %x, want %x", got, want)
 		}
-	}
-	if same {
-		t.Fatal("周期セキュアのパラメータが毎回同じになっている")
 	}
 }

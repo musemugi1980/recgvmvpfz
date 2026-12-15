@@ -4,7 +4,7 @@
 package mb86h57
 
 import (
-	"crypto/rand"
+	"crypto/sha1"
 	"encoding/binary"
 	"encoding/hex"
 	"fmt"
@@ -103,46 +103,59 @@ func (d *Device) PollStatus() (uint16, uint32, error) {
 }
 
 // 純正の定常状態 (c): 約 31.4 秒ごとのセキュアコマンド「対」。
-// キャプチャでは毎周期、cmdId 0x02010200（paramCount 0）の直後
-// に cmdId 0x02020400（paramCount 5、パラメータ 20 バイトは毎回
-// 変わる）が続く。0x02020400 単独では初回だけ status 0 で、
-// 2 回目はパラメータを変えても status 0x00000001 になることを
-// 実機で確認した（2026-12-13）。0x02010200 が対の状態を
-// リセット（開始）するコマンドだとみられる。
+// cmdId 0x02010200（paramCount 0）でチャレンジを受け取り、
+// その応答から導出した 20 バイトを cmdId 0x02020400
+// （paramCount 5）のパラメータにして返す。導出方法は公式
+// カーネルドライバ gvmvpfz.sys の静的解析で特定し、実キャプ
+// チャ 15 周期分で検証済み（2026-12-15）:
+//
+//	params = SHA1(平文ブロック[16:48] || magicNumber ||
+//	              uint32be(pairCounter))
+//
+// 平文ブロックは cmd1 応答の暗号化領域をセッション鍵で復号
+// したもの。[16:48] は wireDword デコードもバイトスワップも
+// せずバイト列のまま使う。pairCounter は認証成功で 1、ペア
+// 成功ごとに +1（0xFFFFFFFF の次は 1）。
 const (
 	periodicSecureCmdID1 = 0x02010200
 	periodicSecureCmdID2 = 0x02020400
 )
 
-// freshPeriodicParams は周期セキュアコマンド用の 20 バイトを
-// 毎回新しく生成する。
-func freshPeriodicParams() ([]byte, error) {
-	b := make([]byte, 20)
-	if _, err := rand.Read(b); err != nil {
-		return nil, err
-	}
-	return b, nil
+// periodicParams は cmd1 の応答（processSecureResponse 適用
+// 済みのブロック）から cmd2 のパラメータを導出する。
+func periodicParams(processedResp []byte, counter uint32) []byte {
+	var ctr [4]byte
+	binary.BigEndian.PutUint32(ctr[:], counter)
+	h := sha1.New()
+	h.Write(processedResp[16:48])
+	h.Write(magicNumber)
+	h.Write(ctr[:])
+	return h.Sum(nil)
 }
 
 // PeriodicSecure は純正の周期セキュアコマンド対
 // （0x02010200 → 0x02020400）を 1 組送る。戻り値は、送った
-// パラメータと、両コマンドの応答 status。
+// パラメータと、両コマンドの応答 status。両方 status 0 の
+// ときだけ pairCounter を進める。
 func (d *Device) PeriodicSecure() ([]byte, uint32, uint32, error) {
-	params, err := freshPeriodicParams()
+	resp1, err := d.sendSecureCommandMode(periodicSecureCmdID1,
+		buildSecureCmd(periodicSecureCmdID1, 0, nil), false, true)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	resp1, err := d.sendSecureCommand(periodicSecureCmdID1,
-		buildSecureCmd(periodicSecureCmdID1, 0, nil))
-	if err != nil {
-		return params, 0, 0, err
-	}
 	_, status1, _ := decodeSecureResponse(resp1)
+	params := periodicParams(resp1, d.pairCounter)
 	resp2, err := d.sendSecureCommand(periodicSecureCmdID2,
 		buildSecureCmd(periodicSecureCmdID2, 5, params))
 	if err != nil {
 		return params, status1, 0, err
 	}
 	_, status2, _ := decodeSecureResponse(resp2)
+	if status1 == 0 && status2 == 0 {
+		d.pairCounter++
+		if d.pairCounter == 0 {
+			d.pairCounter = 1
+		}
+	}
 	return params, status1, status2, nil
 }

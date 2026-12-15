@@ -127,14 +127,40 @@ func aesCBC(key, data []byte, encrypt bool) []byte {
 	return out
 }
 
+// processSecureResponse は窓から読んだ応答ブロックに swap16 を
+// 適用し、key があれば暗号化領域 [12:508) を復号する。
+func processSecureResponse(out []byte, key []byte) {
+	swap16(out, 510)
+	if key == nil {
+		return
+	}
+	cipherResp := make([]byte, 496)
+	for i := 0; i < 248; i++ {
+		cipherResp[i*2] = out[12+i*2+1]
+		cipherResp[i*2+1] = out[12+i*2]
+	}
+	plain := aesCBC(key, cipherResp, false)
+	copy(out[12:508], plain)
+}
+
 // sendSecureCommand は input（buildSecureCmd の出力）を送り、
-// 応答の 512 バイト（復号済み）を返す。セキュア窓は共有資源
-// なので、呼び出し全体を secureMu で直列化する。
+// 応答の 512 バイト（復号済み）を返す。暗号化の要否は cmdID の
+// 0x400 ビットで決める。セキュア窓は共有資源なので、呼び出し
+// 全体を secureMu で直列化する。
 func (d *Device) sendSecureCommand(cmdID uint32, input []byte) ([]byte, error) {
+	enc := cmdID&0x400 != 0
+	return d.sendSecureCommandMode(cmdID, input, enc, enc)
+}
+
+// sendSecureCommandMode はリクエストの暗号化と応答の復号を
+// 個別に指定できる版。cmdId 0x02010200（周期コマンド対の前半）
+// はリクエストは平文だが応答の領域は暗号化されているため、
+// そちらで使う。
+func (d *Device) sendSecureCommandMode(cmdID uint32, input []byte, encryptReq, decryptResp bool) ([]byte, error) {
 	d.secureMu.Lock()
 	defer d.secureMu.Unlock()
 	buf := append([]byte(nil), input...)
-	encrypted := cmdID&0x400 != 0 && d.sessionKey != nil
+	encrypted := encryptReq && d.sessionKey != nil
 	if encrypted {
 		c := aesCBC(d.sessionKey, buf[12:508], true)
 		for i := 0; i < 248; i++ {
@@ -162,15 +188,10 @@ func (d *Device) sendSecureCommand(cmdID uint32, input []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	swap16(out, 510)
-	if encrypted {
-		cipherResp := make([]byte, 496)
-		for i := 0; i < 248; i++ {
-			cipherResp[i*2] = out[12+i*2+1]
-			cipherResp[i*2+1] = out[12+i*2]
-		}
-		plain := aesCBC(d.sessionKey, cipherResp, false)
-		copy(out[12:508], plain)
+	var respKey []byte
+	if decryptResp {
+		respKey = d.sessionKey
 	}
+	processSecureResponse(out, respKey)
 	return out, nil
 }

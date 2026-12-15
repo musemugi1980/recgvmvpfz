@@ -57,6 +57,10 @@ type Device struct {
 	sessionKey  []byte // Secure Auth で導出した AES 鍵
 	contentsKey []byte // retainSecureEP で得た Contents Key
 
+	// pairCounter は周期セキュアコマンド対のカウンタ。
+	// 認証成功で 1、ペア成功ごとに +1（公式ドライバと同一）。
+	pairCounter uint32
+
 	// secureMu はセキュア窓（0x83000）の利用を直列化する。
 	// 周期コマンド対を別 goroutine から送るため、認証や
 	// retainSecureEP と窓書き込みが交錯しないようにする。

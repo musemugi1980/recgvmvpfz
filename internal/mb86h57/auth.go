@@ -90,6 +90,7 @@ func (d *Device) Authenticate() error {
 		return fmt.Errorf("CER_RES_SEND が失敗 (status 0x%08x)", status2)
 	}
 	d.sessionKey = key
+	d.pairCounter = 1
 	d.logf("derived AES key: %x", key)
 	return nil
 }
