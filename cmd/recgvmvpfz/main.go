@@ -200,9 +200,13 @@ func cmdProbe(args []string) error {
 	}
 	if w, err := dev.ChipWindow(); err == nil {
 		fmt.Printf("チップ窓 0x80000: %q\n", w)
+	} else {
+		fmt.Printf("チップ窓 0x80000: 読めない (%v)\n", err)
 	}
 	if st, err := dev.ReadState(); err == nil {
 		fmt.Printf("STATE: 0x%04x\n", st)
+	} else {
+		fmt.Printf("STATE: 読めない (%v)\n", err)
 	}
 	return nil
 }
