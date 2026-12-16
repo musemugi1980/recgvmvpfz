@@ -24,21 +24,30 @@ const (
 	bulkInResp1214Hdr = "000304be000000008000"
 	// Bulk OUT request header, seq 15, EP 0x02, length 65536,
 	// and the first 32 bytes of its firmware data ("MB8AC018").
-	bulkOutReq15Hdr   = "8003000f00010e0202018200000000010000"
-	bulkOutReq15Data  = "4d4238414330313800000000000000a00038000000000009000388206f520dbe"
-	bulkOutReq18Hdr   = "8003001200010e0202018200000000008a40" // seq 18, last chunk, 35392 bytes
-	bulkOutResp15     = "8003000f000000000000"                 // data-less ack
-	intReq21          = "0002001500010e8302018040000100000040" // interrupt submit, seq 21, EP 0x83, len 64
-	intResp21         = "00020015000000000003200000"           // 3-byte interrupt packet
-	intReq23          = "0002001700010e8302018040000100000040"
-	intResp23         = "00020017000000000006100003000380" // 6-byte interrupt packet
-	intCancel1252     = "400204e400010e8302018040000100000000"
-	bulkInReq5239     = "0003147700010e8102018200000000008000"
-	bulkCancel5239    = "4003147700010e8102018200000000000000"
-	ctrlOutReq13      = "8001000d00010e000201000840bc09000074000000020004"
-	ctrlOutResp13     = "8001000d000000000000"
-	tsPacket188       = "4705811bf663dbb1ae0736f6df307fff4e6b048d87c45fd456a5783aaabb1ae6fffd29dbf6c69865e6d4a64ccd655cf54998b29cc33ade609c5b5878a7d81d8c746202bd31517a60ccb96fb9029af0f190903199ed32c23c30e2e476f69241120fb5d86e7dac72f7f51eed55896124c4f6990f13aaeca9a86d9d20629e23cb46193ae160b8cf611cc94ed48be46b7a49f7af66158d6d83b50fef39bba70f1bab4d9e831cfc5b9a44dd3ff4310c950cb2ae6ea63b0bc1a1ef163c186c"
-	bulkTestDeviceAdr = 14 // dev-001/014/0
+	bulkOutReq15Hdr  = "8003000f00010e0202018200000000010000"
+	bulkOutReq15Data = "4d4238414330313800000000000000a00038000000000009000388206f520dbe"
+	bulkOutReq18Hdr  = "8003001200010e0202018200000000008a40" // seq 18, last chunk, 35392 bytes
+	bulkOutResp15    = "8003000f000000000000"                 // data-less ack
+	intReq21         = "0002001500010e8302018040000100000040" // interrupt submit, seq 21, EP 0x83, len 64
+	intResp21        = "00020015000000000003200000"           // 3-byte interrupt packet
+	intReq23         = "0002001700010e8302018040000100000040"
+	intResp23        = "00020017000000000006100003000380" // 6-byte interrupt packet
+	intCancel1252    = "400204e400010e8302018040000100000000"
+	bulkInReq5239    = "0003147700010e8102018200000000008000"
+	bulkCancel5239   = "4003147700010e8102018200000000000000"
+	ctrlOutReq13     = "8001000d00010e000201000840bc09000074000000020004"
+	ctrlOutResp13    = "8001000d000000000000"
+	// 自前クライアントの実キャプチャ (capture/ours_events.txt、
+	// LAN 内のマシン 上の recgvmvpfz --sxvl、2026-12-17) から。
+	// 機器は dev-001/017/0 だったのでデバイスアドレスバイトは
+	// 17 (0x11)。公式キャプチャ分 (0x0e) と並べて、アドレス
+	// バイトだけが違う同形であることを固定する。
+	oursBulkInReq1067  = "0003042b0001118102018200000000008000" // bulk IN request, seq 1067
+	oursBulkCancel1075 = "400304330001118102018200000000000000" // its sibling cancel, seq 1075
+	oursBulkInResp4968 = "00031368000000008000"                 // bulk IN response header, seq 4968, len 32768
+	oursDeviceAdr      = 17                                     // dev-001/017/0
+	tsPacket188        = "4705811bf663dbb1ae0736f6df307fff4e6b048d87c45fd456a5783aaabb1ae6fffd29dbf6c69865e6d4a64ccd655cf54998b29cc33ade609c5b5878a7d81d8c746202bd31517a60ccb96fb9029af0f190903199ed32c23c30e2e476f69241120fb5d86e7dac72f7f51eed55896124c4f6990f13aaeca9a86d9d20629e23cb46193ae160b8cf611cc94ed48be46b7a49f7af66158d6d83b50fef39bba70f1bab4d9e831cfc5b9a44dd3ff4310c950cb2ae6ea63b0bc1a1ef163c186c"
+	bulkTestDeviceAdr  = 14 // dev-001/014/0
 )
 
 // TestXferFramingMatchesCapture pins the bulk/interrupt request
@@ -186,6 +195,41 @@ func TestXferFramingMatchesCapture(t *testing.T) {
 
 // TestControlOutMatchesCapture pins the control OUT frame
 // (22-byte header + data stage) against capture seq 13.
+// TestXferFramingMatchesOurCapture pins the builders against the
+// frames our own client put on the wire in the LAN 内のマシン record
+// capture (sxvl-ours.pcap; see capture/OURS_ANALYSIS.md in the sxvl
+// repo). The point is that our requests were already byte-identical
+// in shape to the official client's — only the device-address byte
+// follows the (different) device path.
+func TestXferFramingMatchesOurCapture(t *testing.T) {
+	got, err := BuildBulkInRequest(1067, oursDeviceAdr, 0x81, 32768)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := mustHex(oursBulkInReq1067); !bytes.Equal(got, want) {
+		t.Fatalf("bulk IN request (ours, seq 1067) differs:\n got % x\nwant % x", got, want)
+	}
+	got, err = BuildCancelRequest(1075, TypeBulkIn, oursDeviceAdr, 0x81)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := mustHex(oursBulkCancel1075); !bytes.Equal(got, want) {
+		t.Fatalf("bulk cancel (ours, seq 1075) differs:\n got % x\nwant % x", got, want)
+	}
+	respFrame := append(mustHex(oursBulkInResp4968), make([]byte, 32768)...)
+	resp, err := ParseResponse(respFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Type != TypeBulkIn || resp.Seq != 4968 || len(resp.Data) != 32768 {
+		t.Fatalf("bulk IN response parsed as type=%#04x seq=%d data=%d bytes",
+			resp.Type, resp.Seq, len(resp.Data))
+	}
+	if built := BuildResponse(TypeBulkIn, 4968, make([]byte, 32768)); !bytes.Equal(built[:ResponseHeaderLen], mustHex(oursBulkInResp4968)) {
+		t.Fatalf("bulk IN response header differs:\n got % x\nwant % x", built[:ResponseHeaderLen], mustHex(oursBulkInResp4968))
+	}
+}
+
 func TestControlOutMatchesCapture(t *testing.T) {
 	setup := Setup{RequestType: 0x40, Request: 0xbc, Value: 0x0900, Index: 0x0074, Length: 2}
 	frame := buildControlRequest(13, TypeControlOut, setup, bulkTestDeviceAdr)

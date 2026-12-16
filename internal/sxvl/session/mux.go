@@ -20,6 +20,7 @@ package session
 // 応答は連番が一致しなければ読み捨てられる。
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -31,6 +32,10 @@ import (
 
 // ErrTimeout は Mux の転送が期限までに終わらなかったことを表す。
 var ErrTimeout = errors.New("session: transfer timed out")
+
+// ErrCanceled は Mux の転送が context 経由で取り消されたことを表す。
+// 取り消しの際は、期限切れと同じく対象のキャンセルフレームを送る。
+var ErrCanceled = errors.New("session: transfer canceled")
 
 // Mux は 1 本の TCP セッションを複数 goroutine で共有するクライアント。
 // DialMux の直後に SetDeviceAddress を呼んでから使うこと。
@@ -176,6 +181,13 @@ func (m *Mux) writeFrame(frame []byte) error {
 // 対象のキャンセルフレームを送る。timeout が 0 以下なら期限なし
 // (応答か接続の死まで待つ)。
 func (m *Mux) roundTrip(frame []byte, seq, wantType uint16, endpoint uint8, cancelBase uint16, timeout time.Duration) (*Response, error) {
+	return m.roundTripCtx(context.Background(), frame, seq, wantType, endpoint, cancelBase, timeout)
+}
+
+// roundTripCtx は roundTrip に context による取り消しを足したもの。
+// 取り消されたら待ち手を外し、cancelBase が 0 でなければ対象の
+// キャンセルフレームを送って ErrCanceled を返す。
+func (m *Mux) roundTripCtx(ctx context.Context, frame []byte, seq, wantType uint16, endpoint uint8, cancelBase uint16, timeout time.Duration) (*Response, error) {
 	ch := make(chan *Response, 1)
 	m.mu.Lock()
 	if m.readErr != nil {
@@ -220,6 +232,12 @@ func (m *Mux) roundTrip(frame []byte, seq, wantType uint16, endpoint uint8, canc
 			_ = m.Cancel(cancelBase, seq, endpoint)
 		}
 		return nil, ErrTimeout
+	case <-ctx.Done():
+		m.removeWaiter(seq)
+		if cancelBase != 0 {
+			_ = m.Cancel(cancelBase, seq, endpoint)
+		}
+		return nil, ErrCanceled
 	}
 }
 
@@ -291,6 +309,24 @@ func (m *Mux) BulkRead(endpoint uint8, length uint32, timeout time.Duration) ([]
 		return nil, err
 	}
 	resp, err := m.roundTrip(frame, seq, TypeBulkIn, endpoint, TypeBulkIn, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Data, nil
+}
+
+// BulkReadContext は BulkRead の context 版: 期限は設けず、応答か
+// 接続の死か、ctx の取り消しまで待つ。取り消されたら対象の
+// キャンセルフレームを送って ErrCanceled を返す。ストリーム受信
+// のように「データが来るまで無期限に 1 本だけ投げておく」用途
+// (公式クライアントのバルク IN 運用) のためのもの。
+func (m *Mux) BulkReadContext(ctx context.Context, endpoint uint8, length uint32) ([]byte, error) {
+	seq := m.allocSeq()
+	frame, err := buildXferHeader(seq, TypeBulkIn, m.devAddr, endpoint, length)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := m.roundTripCtx(ctx, frame, seq, TypeBulkIn, endpoint, TypeBulkIn, 0)
 	if err != nil {
 		return nil, err
 	}

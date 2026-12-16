@@ -48,3 +48,21 @@ LAN 内のマシン からの実機 probe が TCP 19540 connection refused で
   ポーリング) と割り込み読みを並行して行うため、公式クライアントと
   同じく連番で応答を照合する受け手が要る。
 - バックエンド本体は `internal/sxvldev` (このディレクトリの外)。
+
+## 2026-12-17 の追随 (受信 0 バイト / 終了後 0xffff の修正)
+
+自前クライアントの録画キャプチャ (sxvl 側 `capture/OURS_ANALYSIS.md`)
+の解析で、ワイヤ上の振る舞いが公式クライアントと違う箇所が
+特定できたため、このリポジトリ側で直した (Mux と sxvldev は
+元々こちら側の追加で、sxvl 本家には対応する変更はない。
+本家の `Conn.BulkRead` は最初から期限なしで待つ実装):
+
+- `session/mux.go` — `BulkReadContext` を追加。context で取り消すと
+  対象のキャンセルフレームを 1 回送って `ErrCanceled` を返す。
+- `internal/sxvldev/stream.go` — ストリーム受信を「バルク IN
+  1 本ピンポン・期限なし」に変更。以前の「12 本同時 + 1 秒期限で
+  キャンセル→投げ直し」は実機で受信 0 バイトの再現条件だった。
+- `internal/sxvldev/sxvldev.go` — Close で DISCONNECT の前に
+  1 秒の静定待ち (closeSettle) を入れた。終了後 STATE 0xffff の
+  仮説 (解放直後のサーバー側再列挙との競合) への対策で、
+  実機での効果は未検証。

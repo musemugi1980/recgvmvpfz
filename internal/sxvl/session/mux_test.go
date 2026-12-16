@@ -5,6 +5,7 @@ package session
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -245,6 +246,73 @@ func TestMuxInterruptTimeoutCancels(t *testing.T) {
 	}
 	if !bytes.Equal(data, []byte{0x5A}) {
 		t.Errorf("制御 IN のデータ = % x, want 5a", data)
+	}
+}
+
+// TestMuxBulkReadContextCancel は、BulkReadContext が context の
+// 取り消しで ErrCanceled を返し、対象連番のキャンセルフレームを
+// ちょうど 1 回送ることを確かめる (ストリームの Stop が使う経路)。
+func TestMuxBulkReadContextCancel(t *testing.T) {
+	srv := startFakeMuxServer(t, nil) // 何にも答えない
+
+	mux, err := DialMux(srv.addr(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+	mux.SetDeviceAddress(17)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := mux.BulkReadContext(ctx, 0x81, 32768)
+		done <- err
+	}()
+	// バルク IN フレームが届いてから取り消す。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		srv.mu.Lock()
+		n := len(srv.frames)
+		srv.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	srv.mu.Lock()
+	if len(srv.frames) != 1 {
+		srv.mu.Unlock()
+		t.Fatalf("届いたフレーム = %d 件, want 1", len(srv.frames))
+	}
+	reqFrame := srv.frames[0]
+	srv.mu.Unlock()
+	cancel()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("BulkReadContext: err = %v, want ErrCanceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("取り消してもバルク読みが戻らない")
+	}
+
+	// キャンセルフレームが 1 回だけ届き、対象連番・EP が一致すること。
+	deadline = time.Now().Add(2 * time.Second)
+	for srv.cancelCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if srv.cancelCount() != 1 {
+		t.Fatalf("キャンセル = %d 件, want 1", srv.cancelCount())
+	}
+	c := srv.cancels[0]
+	req, err := ParseXferRequest(reqFrame)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Seq != req.Seq || c.Endpoint != 0x81 || c.Type != TypeBulkIn|CancelBit {
+		t.Errorf("キャンセル = seq %d ep 0x%02x type %#04x, want seq %d ep 0x81 type %#04x",
+			c.Seq, c.Endpoint, c.Type, req.Seq, TypeBulkIn|CancelBit)
 	}
 }
 

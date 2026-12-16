@@ -49,6 +49,18 @@ const (
 	// tcpDialBudget は TCP 19540 へのダイヤルをリトライする上限。
 	// サーバーのリスナは情報パケット送信後に開く。
 	tcpDialBudget = 3 * time.Second
+	// closeSettle は Close で DISCONNECT を送る前に置く静定待ち。
+	// 実機では、ファームウェアを起動したセッション (card / record)
+	// の終了直後に DISCONNECT すると、次回 probe で STATE 0xffff
+	// (ファームウェア無応答) になっていることが繰り返し起きた
+	// (probe だけのセッションでは起きない)。サーバーは切断の
+	// たびに機器を再列挙しているらしく (デバイスパスが接続ごとに
+	// 005→011→015→017 と変わる)、セッション解放 (3,1) の直後に
+	// その再列挙 (USB リセット相当) が当たるとファームウェア側の
+	// 後始末が完了しない、というのが現時点の仮説。KA を生かした
+	// まま少し待ってから DISCONNECT する (sxvl の
+	// capture/OURS_ANALYSIS.md 参照)。
+	closeSettle = time.Second
 )
 
 // Options は Open の指定。
@@ -368,11 +380,16 @@ func (d *Device) PID() uint16 { return d.pid }
 // (usbfs との表面の互換のためにある)。
 func (d *Device) Claim(number uint32) error { return nil }
 
-// Close はセッションを閉じる: KA を止め、EXEC DISCONNECT を送り、
-// TCP とソケットを閉じる。公式クライアントと同じく、DISCONNECT の
-// 直後に TCP を閉じる順序にする。
+// Close はセッションを閉じる: 静定待ちのあと KA を止め、
+// EXEC DISCONNECT を送り、TCP とソケットを閉じる。公式クライアント
+// と同じく、DISCONNECT の直後に TCP を閉じる順序にする。
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
+		if d.mux != nil {
+			// セッションを張った場合のみ、ファームウェア側の
+			// 後始末が済むのを待ってから切断する (closeSettle)。
+			time.Sleep(closeSettle)
+		}
 		err := d.disconnect()
 		if d.mux != nil {
 			_ = d.mux.Close()
