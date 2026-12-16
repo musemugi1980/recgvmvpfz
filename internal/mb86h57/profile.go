@@ -19,7 +19,8 @@ type Profile struct {
 // Profiles は対応機種の一覧。FZ 系は同じ基板（TAYGETA-2、
 // MB86H57A + Sony MJ111）で、ファームウェアも小売 FZ のパッケージの
 // ものが FZ-LO / FZ-WH で動くことを確認済み（2026-12-13）。
-// 小売 FZ も同じ手順で動く想定だが、実機未確認なので Verified=false。
+// 小売 FZ も実機で全手順（認証→B-CAS→選局→受信→復号→終了処理）
+// を確認済み（2026-12-16）。導出される AES 鍵は 3 機種とも同一。
 // GV-DTX051 は WN-G300TVGR 内蔵チューナーの USB ID で、純正ドライバ
 // gvdtx051.sys が gvmvpfz.sys と同一ビルド（名前文字列のみ差）、
 // ファームウェア4本もバイト同一と確認済み（2026-12-15、
@@ -29,7 +30,7 @@ var Profiles = []Profile{
 	{Name: "GV-MVP/FZ-LO", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053e},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-MVP/FZ", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0533},
-		Verified: false, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-MVP/FZ/WH", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0539},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-DTX051", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053d},
