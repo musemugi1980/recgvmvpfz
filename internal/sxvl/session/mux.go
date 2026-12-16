@@ -52,17 +52,34 @@ type Mux struct {
 // DialMux は TCP セッションを開き、応答読み取り goroutine を始める。
 // 機器の確保 (JCP EXEC SCANNER CONNECT:) は呼び出し側の仕事。
 func DialMux(addr string, timeout time.Duration) (*Mux, error) {
-	conn, err := net.DialTimeout("tcp4", addr, timeout)
+	conn, err := dialTCP(addr, timeout, 0)
 	if err != nil {
 		return nil, err
 	}
+	return newMux(conn), nil
+}
+
+// DialMuxRetry は DialMux と同じだが、サーバーが接続を拒否する間は
+// budget が尽きるまで 200ms 間隔でリトライする。WN-G300TVGR は
+// EXEC SCANNER CONNECT: を処理してデバイス情報パケットを送る
+// (約 300ms 後) までは TCP 19540 を開かないため、確保直後の
+// ダイヤルは拒否されるのが普通 (sxvl 本家の session.dialTCP 参照)。
+func DialMuxRetry(addr string, timeout time.Duration, budget time.Duration) (*Mux, error) {
+	conn, err := dialTCP(addr, timeout, budget)
+	if err != nil {
+		return nil, err
+	}
+	return newMux(conn), nil
+}
+
+func newMux(conn net.Conn) *Mux {
 	m := &Mux{
 		conn:    conn,
 		devAddr: defaultDeviceAddress,
 		waiters: make(map[uint16]chan *Response),
 	}
 	go m.readLoop()
-	return m, nil
+	return m
 }
 
 // SetDeviceAddress は Conn.SetDeviceAddress と同じ。転送を始める前に呼ぶ。

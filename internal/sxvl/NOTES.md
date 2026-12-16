@@ -23,6 +23,23 @@ SX Virtual Link (SXUPTP) クライアントの単独プロジェクト
 取り込んだファイルは import パス以外、sxvl 側と同一 (テストの
 フィクスチャ含む)。
 
+## 2026-12-17 の追随 (TCP refused 修正)
+
+LAN 内のマシン からの実機 probe が TCP 19540 connection refused で
+失敗した件の修正を、sxvl 本家の作業ツリーから取り込んだ:
+
+- `jcp/deviceinfo.go` — デバイス情報パケット (1024 バイト) の
+  パース/構築。ワードスワップされた記述子を正規形に戻す。
+- `jcp/claim.go` — `Claim`: 自側 UDP 19540 にバインドした JCP
+  クライアント + `WaitDeviceInfo`。サーバーは EXEC CONNECT の
+  約 300ms 後に情報パケットをクライアントの UDP 19540 へ送り、
+  その後に TCP リスナを開くとみられるため、この姿勢が要る。
+- `session` の `dialTCP` / `DialRetry` — TCP ダイヤルのリトライ
+  (200ms 間隔)。`session/mux.go` の `DialMuxRetry` もこれを使う。
+- バックエンド (`internal/sxvldev`) は Open で Claim を使い、
+  情報パケット受信 → DialMuxRetry の順に進む。エンドポイントは
+  情報パケットの記述子を正とし、GET_DESCRIPTOR は予備。
+
 ## このリポジトリ側で追加したもの
 
 - `session/mux.go` — 複数の転送を同時に投げられる多重化クライアント

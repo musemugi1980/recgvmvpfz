@@ -8,8 +8,14 @@
 //
 // 開くときの流れは公式クライアントのキャプチャ (sxvl プロジェクトの
 // capture/CONNECT_FINDINGS.md) の再現:
-// 発見 (ユニキャスト) → JCP で機器一覧 → EXEC SCANNER CONNECT:
-// → キープアライブ (KA) をセッション中維持 → TCP 19540 セッション。
+// 発見 (ユニキャスト) → 自側 UDP 19540 にバインドしたソケットで
+// JCP 機器一覧 → EXEC SCANNER CONNECT: → デバイス情報パケット
+// (1024 バイト) の到着を待つ → TCP 19540 セッション (リスナが
+// 開くまでリトライ) → キープアライブ (KA) をセッション中維持。
+// サーバーは EXEC の約 300ms 後に情報パケットをクライアントの
+// UDP 19540 へ送り、その直後に TCP を開くため、バインド無し・
+// 待ち無しでは TCP が connection refused になる (2026-12-17 に
+// LAN 内のマシン から実機で確認した失敗の修正)。
 // 閉じるときは EXEC SCANNER DISCONNECT: を必ず送り、機器を
 // 掴んだまま残さない。
 package sxvldev
@@ -37,6 +43,12 @@ const (
 	// KA の間隔と初回までの遅延 (公式クライアントの実測どおり)。
 	kaInterval = 8 * time.Second
 	kaDelay    = 1 * time.Second
+	// infoWaitTimeout は EXEC CONNECT 後にデバイス情報パケットを
+	// 待つ上限。実機では約 300ms で届く。
+	infoWaitTimeout = 3 * time.Second
+	// tcpDialBudget は TCP 19540 へのダイヤルをリトライする上限。
+	// サーバーのリスナは情報パケット送信後に開く。
+	tcpDialBudget = 3 * time.Second
 )
 
 // Options は Open の指定。
@@ -68,9 +80,12 @@ type Device struct {
 	serverRec *discovery.ServerRecord
 	jcpDevice *jcp.Device
 
-	jcpTransport jcp.Transport
-	jcpClient    *jcp.Client
-	scannerArgs  jcp.ScannerArgs
+	claim       *jcp.Claim
+	jcpClient   *jcp.Client
+	scannerArgs jcp.ScannerArgs
+	// deviceInfo は EXEC CONNECT 後に届いたデバイス情報パケット
+	// (届かなかったら nil)。
+	deviceInfo *jcp.DeviceInfo
 
 	mux *session.Mux
 
@@ -151,28 +166,26 @@ func Open(ctx context.Context, o Options) (*Device, error) {
 	}
 	logf("sxvl: server %s (%s, %s) mac %v", rec.Name, rec.Model, rec.Version, rec.MAC)
 
-	// EXEC の引数に使う自側 IPv4 は、サーバーへの経路の送信元。
-	probe, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: serverIP, Port: o.Port})
-	if err != nil {
-		return nil, fmt.Errorf("sxvl: %v への経路を調べられない: %w", serverIP, err)
-	}
-	clientIP := probe.LocalAddr().(*net.UDPAddr).IP
-	_ = probe.Close()
-
-	transport, err := jcp.DialUDP(net.JoinHostPort(serverIP.String(), strconv.Itoa(o.Port)), o.Timeout)
+	// JCP は公式クライアントと同じく、自側 UDP 19540 にバインド
+	// したソケットから話す。サーバーは EXEC CONNECT のあと、この
+	// ポートへデバイス情報パケットを送ってくる (sxvl の
+	// internal/sxvl/jcp/claim.go 参照)。19540 が使用中なら
+	// DialClaim がその旨のエラーにする。
+	claim, err := jcp.DialClaim(serverIP, o.Port, o.Timeout)
 	if err != nil {
 		return nil, fmt.Errorf("sxvl: JCP へ接続できない: %w", err)
 	}
+	clientIP := claim.ClientIP()
 	d := &Device{
-		host:         o.Host,
-		serverIP:     serverIP,
-		serverRec:    rec,
-		jcpTransport: transport,
-		jcpClient:    &jcp.Client{T: transport},
-		kaDone:       make(chan struct{}),
+		host:      o.Host,
+		serverIP:  serverIP,
+		serverRec: rec,
+		claim:     claim,
+		jcpClient: claim.Client,
+		kaDone:    make(chan struct{}),
 	}
 	cleanup := func() {
-		_ = transport.Close()
+		_ = claim.Close()
 		if d.kaConn != nil {
 			_ = d.kaConn.Close()
 		}
@@ -223,11 +236,31 @@ func Open(ctx context.Context, o Options) (*Device, error) {
 	d.kaWG.Add(1)
 	go d.keepAliveLoop()
 
-	mux, err := session.DialMux(net.JoinHostPort(serverIP.String(), strconv.Itoa(o.Port)), o.Timeout)
+	// サーバーがデバイス情報パケット (1024 バイト) を自側 UDP
+	// 19540 へ送ってくるのを待つ。実機では約 300ms で届き、
+	// サーバーはその後に TCP リスナを開く。届かなくても致命的
+	// にはしないが、TCP が開けないときの切り分け材料として
+	// 受信有無をログとエラーに残す。
+	info, ierr := claim.WaitDeviceInfo(infoWaitTimeout)
+	switch {
+	case ierr != nil:
+		logf("sxvl: デバイス情報パケットを解釈できない (続行する): %v", ierr)
+	case info != nil:
+		d.deviceInfo = info
+		logf("sxvl: デバイス情報パケットを受信 (serial %q)", info.Serial)
+	default:
+		logf("sxvl: デバイス情報パケットは来なかった (TCP 接続を試みる)")
+	}
+
+	mux, err := session.DialMuxRetry(net.JoinHostPort(serverIP.String(), strconv.Itoa(o.Port)), o.Timeout, tcpDialBudget)
 	if err != nil {
 		d.disconnect()
 		cleanup()
-		return nil, fmt.Errorf("sxvl: TCP セッションを開けない: %w", err)
+		gotInfo := "なし"
+		if d.deviceInfo != nil {
+			gotInfo = "あり"
+		}
+		return nil, fmt.Errorf("sxvl: TCP セッションを開けない (デバイス情報パケット受信: %s): %w", gotInfo, err)
 	}
 	mux.SetDeviceAddress(devAddr)
 	d.mux = mux
@@ -347,7 +380,7 @@ func (d *Device) Close() error {
 		if d.kaConn != nil {
 			_ = d.kaConn.Close()
 		}
-		_ = d.jcpTransport.Close()
+		_ = d.claim.Close()
 		d.closeErr = err
 	})
 	return d.closeErr
@@ -434,10 +467,15 @@ func (d *Device) ClearHalt(endpoint uint8) error {
 	return wrapErr(err)
 }
 
-// Endpoints は公式クライアントの列挙と同じく、TCP セッション越しの
-// GET_DESCRIPTOR でコンフィギュレーション記述子を取り、最初の
-// インターフェースのエンドポイントを返す。失敗したら呼び出し側は
-// Profile の既定値にフォールバックする。
+// Endpoints はコンフィギュレーション記述子から、最初の
+// インターフェースのエンドポイントを返す。記述子の出どころは
+// EXEC CONNECT 後に届いたデバイス情報パケットを正とする
+// (サーバー自身が列挙用に用意したもので、実機では TCP 列挙で
+// 取れる記述子と一致することを CONNECT_FINDINGS.md §3 で確認
+// 済み)。情報パケットが無い・読めない場合のみ、公式クライアント
+// の列挙と同じく TCP セッション越しの GET_DESCRIPTOR に
+// フォールバックする。失敗したら呼び出し側は Profile の既定値に
+// フォールバックする。
 func (d *Device) Endpoints() ([]usbdev.Endpoint, error) {
 	d.epsOnce.Do(func() {
 		d.eps, d.epsErr = d.readEndpoints()
@@ -446,6 +484,11 @@ func (d *Device) Endpoints() ([]usbdev.Endpoint, error) {
 }
 
 func (d *Device) readEndpoints() ([]usbdev.Endpoint, error) {
+	if d.deviceInfo != nil && len(d.deviceInfo.ConfigDescriptor) > 0 {
+		if eps, err := parseConfigEndpoints(d.deviceInfo.ConfigDescriptor); err == nil {
+			return eps, nil
+		}
+	}
 	head, err := d.mux.ControlTransfer(session.Setup{
 		RequestType: 0x80, Request: 0x06, Value: 0x0200, Index: 0, Length: 9,
 	}, 5*time.Second)

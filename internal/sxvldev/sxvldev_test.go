@@ -28,9 +28,19 @@ import (
 // SXVL サーバー (発見 + JCP の UDP と、セッションの TCP を同じ
 // ポート番号で受ける) に対して Open → 転送 → Close を回し、
 // CONNECT / DISCONNECT の送出と、失敗時に機器を掴んだまま
-// 残さないことを確かめる。
+// 残さないことを確かめる。フェイクは実機の癖も再現する:
+// EXEC CONNECT のあと、デバイス情報パケット (1024 バイト) を
+// JCP とは別のエフェメラルポートからクライアントの UDP 19540
+// へ送る。
 
 var fakeMAC = net.HardwareAddr{0x00, 0xa0, 0xb0, 0xf1, 0xe1, 0x1f}
+
+// fakeDeviceDescriptor は実機 (GV-DTX051) のデバイス記述子
+// 18 バイト (正規形)。
+var fakeDeviceDescriptor = []byte{
+	0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40,
+	0xbb, 0x04, 0x3d, 0x05, 0x00, 0x01, 0x01, 0x02, 0x00, 0x01,
+}
 
 // fakeConfigDescriptor は実機 (GV-DTX051) のコンフィギュレーション
 // 記述子 46 バイト (sxvl の列挙キャプチャの転記)。
@@ -123,6 +133,7 @@ func (s *fakeServer) serveUDP() {
 			cmd = cmd[:i]
 		}
 		var record []byte
+		sendInfo := false
 		switch {
 		case string(cmd) == "GET USB_DEVICE_LIST":
 			if typ == jcp.TypeDeviceListFirst {
@@ -138,6 +149,9 @@ func (s *fakeServer) serveUDP() {
 				record = okRecord()
 			} else {
 				record = make([]byte, jcp.RecordLen)
+				// 実機と同じく、種別3 の応答のあとにデバイス
+				// 情報パケットを送る (下で応答送信後に行う)。
+				sendInfo = true
 			}
 		case strings.HasPrefix(string(cmd), "EXEC SCANNER DISCONNECT:"):
 			if typ == jcp.TypeDeviceListFirst {
@@ -156,7 +170,27 @@ func (s *fakeServer) serveUDP() {
 			continue
 		}
 		_, _ = s.udp.WriteToUDP(resp, from)
+		if sendInfo {
+			s.sendInfoPacket(from)
+		}
 	}
+}
+
+// sendInfoPacket はデバイス情報パケットを、JCP のソケットとは
+// 別のエフェメラルポートからクライアントへ送る (実機では
+// 送信元 32832 → クライアント UDP 19540)。
+func (s *fakeServer) sendInfoPacket(to *net.UDPAddr) {
+	pkt, err := jcp.BuildDeviceInfo(net.ParseIP("127.0.0.1"), "H11",
+		fakeDeviceDescriptor, fakeConfigDescriptor)
+	if err != nil {
+		return
+	}
+	ephemeral, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 0})
+	if err != nil {
+		return
+	}
+	defer ephemeral.Close()
+	_, _ = ephemeral.WriteToUDP(pkt, to)
 }
 
 // readTCPRequest はセッションのフレームを 1 つ読む (テスト用に
@@ -271,17 +305,50 @@ func skipIfUDPBlocked(t *testing.T, port int) {
 	}
 }
 
+// logCapture は Options.Logf の受け口 (Open は同期的に呼ぶが、
+// -race 対策に mutex で守る)。
+type logCapture struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (l *logCapture) logf(format string, args ...any) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.lines = append(l.lines, fmt.Sprintf(format, args...))
+}
+
+func (l *logCapture) contains(substr string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, line := range l.lines {
+		if strings.Contains(line, substr) {
+			return true
+		}
+	}
+	return false
+}
+
 func TestOpenTransferCloseLifecycle(t *testing.T) {
 	srv := startFakeServer(t, true)
 	skipIfUDPBlocked(t, srv.port)
 
+	logs := &logCapture{}
 	d, err := Open(context.Background(), Options{
 		Host: "127.0.0.1", Port: srv.port,
 		VID: 0x04bb, PID: 0x053d,
 		Timeout: 5 * time.Second,
+		Logf:    logs.logf,
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	// フェイクが送ったデバイス情報パケットを受け取れていること。
+	if !logs.contains("デバイス情報パケットを受信") {
+		t.Errorf("情報パケット受信のログがない: %v", logs.lines)
+	}
+	if d.deviceInfo == nil || d.deviceInfo.Serial != "H11" {
+		t.Errorf("deviceInfo = %+v, want serial H11", d.deviceInfo)
 	}
 	if d.DevicePath() != "dev-001/011/0" {
 		t.Errorf("デバイスパス = %q, want dev-001/011/0", d.DevicePath())
@@ -368,6 +435,9 @@ func TestOpenTransferCloseLifecycle(t *testing.T) {
 
 // TestOpenFailureStillDisconnects は、CONNECT のあと TCP が開けない
 // 場合に、機器を掴んだまま残さず DISCONNECT することを確かめる。
+// エラーにはデバイス情報パケットの受信有無 (切り分け材料) が
+// 含まれることも確かめる。フェイクは情報パケットを送るので、
+// ここでは「あり」になるはず。
 func TestOpenFailureStillDisconnects(t *testing.T) {
 	srv := startFakeServer(t, false) // TCP は受けない
 	skipIfUDPBlocked(t, srv.port)
@@ -379,6 +449,9 @@ func TestOpenFailureStillDisconnects(t *testing.T) {
 	})
 	if err == nil {
 		t.Fatal("TCP が無いのに Open が成功した")
+	}
+	if !strings.Contains(err.Error(), "デバイス情報パケット受信: あり") {
+		t.Errorf("エラーに情報パケット受信有無がない: %v", err)
 	}
 	if c, dc := srv.counts(); c != 1 || dc != 1 {
 		t.Errorf("CONNECT/DISCONNECT = %d/%d 回, want 1/1", c, dc)
