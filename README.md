@@ -73,6 +73,10 @@ go build -o recgvmvpfz.exe ./cmd/recgvmvpfz
 recgvmvpfz probe  [共通]
 recgvmvpfz card   [共通]
 recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+recgvmvpfz tuner-restart --host IP [--force]
+                   WN-G300TVGR の内蔵チューナー (GV-DTX051) を Web UI 経由で
+                   再起動する。ハング時の復旧用。使用中 (SX Virtual Link 接続中)
+                   は効かないため、切断してから実行する（--force で強制送信）
 
 共通のフラグ:
   --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す

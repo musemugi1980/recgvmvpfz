@@ -27,6 +27,9 @@ const usage = `使い方:
   recgvmvpfz probe  [共通]
   recgvmvpfz card   [共通]
   recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+  recgvmvpfz tuner-restart --host IP [--force]
+                   WN-G300TVGR の内蔵チューナーを Web UI 経由で再起動する
+                   （使用中は効かないので SX Virtual Link を切断してから）
 
 共通のフラグ:
   --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
@@ -596,6 +599,8 @@ func main() {
 		err = cmdCard(os.Args[2:])
 	case "record":
 		err = cmdRecord(os.Args[2:])
+	case "tuner-restart":
+		err = runTunerRestart(os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Fprint(os.Stderr, usage)
 		return
