@@ -21,3 +21,17 @@ func TestRadioEnableValue(t *testing.T) {
 		t.Fatalf("state 1: got %q", got)
 	}
 }
+
+func TestTunerStatusLabel(t *testing.T) {
+	cases := []struct{ state, inUse, want string }{
+		{"0", "0", "有効（待機中）"},
+		{"0", "1", "有効（使用中）"},
+		{"1", "0", "無効"},
+		{"1", "1", "無効"},
+	}
+	for _, c := range cases {
+		if got := tunerStatusLabel(c.state, c.inUse); got != c.want {
+			t.Fatalf("(%q, %q): got %q, want %q", c.state, c.inUse, got, c.want)
+		}
+	}
+}

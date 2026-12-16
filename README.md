@@ -73,6 +73,9 @@ go build -o recgvmvpfz.exe ./cmd/recgvmvpfz
 recgvmvpfz probe  [共通]
 recgvmvpfz card   [共通]
 recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+recgvmvpfz tuner-status --host IP
+                   WN-G300TVGR の内蔵チューナー (GV-DTX051) のステータスを
+                   Web UI 経由で表示する（有効（待機中）/ 有効（使用中）/ 無効）
 recgvmvpfz tuner-restart --host IP [--force]
                    WN-G300TVGR の内蔵チューナー (GV-DTX051) を Web UI 経由で
                    再起動する。ハング時の復旧用。使用中 (SX Virtual Link 接続中)
