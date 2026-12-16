@@ -62,6 +62,10 @@ type fakeServer struct {
 	connects    int
 	disconnects int
 	bulkOut     []byte
+	// stateSeq は STATE レジスタ読み (0x82008) への応答列。
+	// 読みのたびに進み、最後の値を繰り返す。空なら 0x0000。
+	stateSeq   []uint16
+	stateReads int
 }
 
 func deviceRecord() []byte {
@@ -251,6 +255,20 @@ func (s *fakeServer) serveTCP() {
 			case setup.Request == 0x06 && setup.Value == 0x0200: // GET_DESCRIPTOR (config)
 				resp = session.BuildResponse(typ, seq,
 					fakeConfigDescriptor[:min(int(setup.Length), len(fakeConfigDescriptor))])
+			case setup.Request == 0xBC && setup.Value == 0x0800 && setup.Index == 0x2008:
+				// STATE レジスタ読み: スクリプトどおりの値を返す。
+				s.mu.Lock()
+				v := uint16(0)
+				if len(s.stateSeq) > 0 {
+					i := s.stateReads
+					if i >= len(s.stateSeq) {
+						i = len(s.stateSeq) - 1
+					}
+					v = s.stateSeq[i]
+				}
+				s.stateReads++
+				s.mu.Unlock()
+				resp = session.BuildResponse(typ, seq, []byte{byte(v >> 8), byte(v)})
 			default: // レジスタ読みのつもり
 				resp = session.BuildResponse(typ, seq, make([]byte, setup.Length))
 			}
@@ -455,6 +473,161 @@ func TestOpenFailureStillDisconnects(t *testing.T) {
 	}
 	if c, dc := srv.counts(); c != 1 || dc != 1 {
 		t.Errorf("CONNECT/DISCONNECT = %d/%d 回, want 1/1", c, dc)
+	}
+}
+
+// shrinkCloseWaits は Close の STATE ポーリング間隔と上限を
+// テスト用に縮め、戻し方を返す。
+func shrinkCloseWaits(t *testing.T, interval, timeout time.Duration) {
+	t.Helper()
+	oldI, oldT := closeStatePollInterval, closeStateTimeout
+	closeStatePollInterval, closeStateTimeout = interval, timeout
+	t.Cleanup(func() { closeStatePollInterval, closeStateTimeout = oldI, oldT })
+}
+
+func openFake(t *testing.T, srv *fakeServer, logs *logCapture) *Device {
+	t.Helper()
+	d, err := Open(context.Background(), Options{
+		Host: "127.0.0.1", Port: srv.port,
+		VID: 0x04bb, PID: 0x053d,
+		Timeout: 5 * time.Second,
+		Logf:    logs.logf,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+// TestCloseWaitsForStateIdle は、Close が DISCONNECT の前に
+// STATE の 0x0011 → 0x0000 遷移を観測するまで待つことを確かめる
+// (解放後の再初期化が済む前に切断しないための修正、TAIL_DIFF.md)。
+func TestCloseWaitsForStateIdle(t *testing.T) {
+	srv := startFakeServer(t, true)
+	skipIfUDPBlocked(t, srv.port)
+	srv.mu.Lock()
+	srv.stateSeq = []uint16{0x0011, 0x0011, 0x0000}
+	srv.mu.Unlock()
+	shrinkCloseWaits(t, 20*time.Millisecond, 5*time.Second)
+
+	logs := &logCapture{}
+	d := openFake(t, srv, logs)
+	start := time.Now()
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed < 40*time.Millisecond {
+		t.Errorf("Close が %v で戻った。STATE 遷移を待っていない", elapsed)
+	}
+	srv.mu.Lock()
+	reads := srv.stateReads
+	srv.mu.Unlock()
+	if reads < 3 {
+		t.Errorf("STATE 読み = %d 回, want >= 3 (0x0011, 0x0011, 0x0000)", reads)
+	}
+	if !logs.contains("STATE 0x0011") || !logs.contains("STATE 0x0000") {
+		t.Errorf("STATE 遷移のログがない: %v", logs.lines)
+	}
+	if c, dc := srv.counts(); c != 1 || dc != 1 {
+		t.Errorf("CONNECT/DISCONNECT = %d/%d 回, want 1/1", c, dc)
+	}
+}
+
+// TestCloseStateTimeoutStillDisconnects は、STATE がいつまでも
+// 0x0000 に落ちなくても、Close が上限で諦めて DISCONNECT する
+// (機器を掴んだまま残さない) ことを確かめる。
+func TestCloseStateTimeoutStillDisconnects(t *testing.T) {
+	srv := startFakeServer(t, true)
+	skipIfUDPBlocked(t, srv.port)
+	srv.mu.Lock()
+	srv.stateSeq = []uint16{0x0011} // 最後の値を繰り返すので永遠に落ちない
+	srv.mu.Unlock()
+	shrinkCloseWaits(t, 20*time.Millisecond, 300*time.Millisecond)
+
+	logs := &logCapture{}
+	d := openFake(t, srv, logs)
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !logs.contains("落ちないため切断する") {
+		t.Errorf("タイムアウトのログがない: %v", logs.lines)
+	}
+	if c, dc := srv.counts(); c != 1 || dc != 1 {
+		t.Errorf("CONNECT/DISCONNECT = %d/%d 回, want 1/1", c, dc)
+	}
+}
+
+// TestWaitStateIdlePollsUntilZero は waitStateIdle のポーリング
+// 自体を、TCP だけのフェイク相手にこの VM でも実行して確かめる
+// (Open を経由するテストは UDP の制約でここでは SKIP になる)。
+// STATE が 0x0011 → 0x0011 → 0x0000 と遷移するスクリプトで、
+// 3 回読んでから戻ることと、遷移がログに残ることを見る。
+func TestWaitStateIdlePollsUntilZero(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	script := []uint16{0x0011, 0x0011, 0x0000}
+	var mu sync.Mutex
+	reads := 0
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		for {
+			frame, err := readTCPRequest(conn)
+			if err != nil {
+				return
+			}
+			typ := binary.BigEndian.Uint16(frame[0:2])
+			seq := binary.BigEndian.Uint16(frame[2:4])
+			if typ != session.TypeControl {
+				continue
+			}
+			_, setup, err := session.ParseControlRequest(frame)
+			if err != nil {
+				return
+			}
+			var data []byte
+			if setup.Request == 0xBC && setup.Value == 0x0800 && setup.Index == 0x2008 {
+				mu.Lock()
+				i := reads
+				if i >= len(script) {
+					i = len(script) - 1
+				}
+				v := script[i]
+				reads++
+				mu.Unlock()
+				data = []byte{byte(v >> 8), byte(v)}
+			} else {
+				data = make([]byte, setup.Length)
+			}
+			if _, err := conn.Write(session.BuildResponse(typ, seq, data)); err != nil {
+				return
+			}
+		}
+	}()
+
+	mux, err := session.DialMux(ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mux.Close()
+	shrinkCloseWaits(t, 20*time.Millisecond, 5*time.Second)
+	logs := &logCapture{}
+	d := &Device{mux: mux, logf: logs.logf}
+	d.waitStateIdle()
+	mu.Lock()
+	got := reads
+	mu.Unlock()
+	if got != 3 {
+		t.Errorf("STATE 読み = %d 回, want 3", got)
+	}
+	if !logs.contains("STATE 0x0011") || !logs.contains("STATE 0x0000") {
+		t.Errorf("STATE 遷移のログがない: %v", logs.lines)
 	}
 }
 

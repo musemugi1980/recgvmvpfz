@@ -63,6 +63,20 @@ const (
 	closeSettle = time.Second
 )
 
+// Close で DISCONNECT の前に STATE (レジスタ 0x82008) が健全な
+// IDLE = 0x0000 に落ちるまで待つポーリングのパラメータ。
+// 公式クライアントは録画後も SXVL セッションを張ったままにし、
+// 解放後のファームウェア再初期化 (Shutdown の最後の STATE 読みは
+// 0x0011 で、0x0000 への遷移はその後に起きる) を時間切れなく
+// 待っている。自前は起動セッションのたびに切断するので、その
+// 遷移が済む前に再列挙が当たるのが 0xffff 化の本命候補であり、
+// ここで遷移完了を観測してから切断する (sxvl の
+// capture/TAIL_DIFF.md 参照)。テストから差し替えられるよう var。
+var (
+	closeStatePollInterval = 250 * time.Millisecond
+	closeStateTimeout      = 15 * time.Second
+)
+
 // Options は Open の指定。
 type Options struct {
 	// Host は機器サーバーの IP (または名前)。必須。
@@ -95,6 +109,7 @@ type Device struct {
 	claim       *jcp.Claim
 	jcpClient   *jcp.Client
 	scannerArgs jcp.ScannerArgs
+	logf        func(format string, args ...any)
 	// deviceInfo は EXEC CONNECT 後に届いたデバイス情報パケット
 	// (届かなかったら nil)。
 	deviceInfo *jcp.DeviceInfo
@@ -195,6 +210,7 @@ func Open(ctx context.Context, o Options) (*Device, error) {
 		claim:     claim,
 		jcpClient: claim.Client,
 		kaDone:    make(chan struct{}),
+		logf:      logf,
 	}
 	cleanup := func() {
 		_ = claim.Close()
@@ -380,14 +396,70 @@ func (d *Device) PID() uint16 { return d.pid }
 // (usbfs との表面の互換のためにある)。
 func (d *Device) Claim(number uint32) error { return nil }
 
-// Close はセッションを閉じる: 静定待ちのあと KA を止め、
-// EXEC DISCONNECT を送り、TCP とソケットを閉じる。公式クライアント
-// と同じく、DISCONNECT の直後に TCP を閉じる順序にする。
+// readState は STATE レジスタ (0x82008) を制御読みで読む
+// (mb86h57.ReadState と同じエンコーディング: ベンダ要求 0xBC、
+// wValue = (reg>>8)&0xF00 = 0x0800、wIndex = reg&0xFFFF = 0x2008、
+// 戻りは big-endian 16 ビット)。
+func (d *Device) readState() (uint16, error) {
+	buf := make([]byte, 2)
+	n, err := d.Control(0xC0, 0xBC, 0x0800, 0x2008, buf, 2000)
+	if err != nil {
+		return 0, err
+	}
+	if n < 2 {
+		return 0, errors.New("sxvl: STATE の読みが短い")
+	}
+	return uint16(buf[0])<<8 | uint16(buf[1]), nil
+}
+
+// waitStateIdle は STATE が 0x0000 (健全な IDLE) に落ちるまで
+// ポーリングする。セキュアセッション解放 (3,1) の直後、
+// ファームウェアは再初期化の途中 (STATE 0x0011) にあり、その
+// 完了前に DISCONNECT の再列挙が当たるのが終了後 0xffff 化の
+// 本命候補 (TAIL_DIFF.md)。ここで遷移の完了を観測してから
+// 切断する。読みが失敗する間も「まだ落ちていない」として待ち、
+// closeStateTimeout を過ぎたら諦めて切断に進む (機器を掴んだ
+// ままにはしない)。KA はこの間も生きている。
+func (d *Device) waitStateIdle() {
+	deadline := time.Now().Add(closeStateTimeout)
+	var last uint16
+	seen := false
+	for {
+		st, err := d.readState()
+		if err == nil {
+			if !seen || st != last {
+				d.logf("sxvl: close: STATE 0x%04x", st)
+				last, seen = st, true
+			}
+			if st == 0x0000 {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			if seen {
+				d.logf("sxvl: close: STATE 0x%04x のまま %v 待ったが 0x0000 に落ちないため切断する",
+					last, closeStateTimeout)
+			} else {
+				d.logf("sxvl: close: STATE を読めないまま %v 待ったため切断する",
+					closeStateTimeout)
+			}
+			return
+		}
+		time.Sleep(closeStatePollInterval)
+	}
+}
+
+// Close はセッションを閉じる: STATE が健全な IDLE に落ちるのを
+// 待ってから静定待ちを置き、KA を止め、EXEC DISCONNECT を送り、
+// TCP とソケットを閉じる。公式クライアントと同じく、
+// DISCONNECT の直後に TCP を閉じる順序にする。
 func (d *Device) Close() error {
 	d.closeOnce.Do(func() {
 		if d.mux != nil {
 			// セッションを張った場合のみ、ファームウェア側の
-			// 後始末が済むのを待ってから切断する (closeSettle)。
+			// 後始末 (解放後の再初期化) が済むのを STATE で
+			// 確認してから切断する (waitStateIdle、closeSettle)。
+			d.waitStateIdle()
 			time.Sleep(closeSettle)
 		}
 		err := d.disconnect()
