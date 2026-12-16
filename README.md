@@ -67,6 +67,31 @@ go build -o recgvmvpfz.exe ./cmd/recgvmvpfz
   列挙・オープン・エンドポイント取得・制御転送まで確認。
   録画の一連は未確認）
 
+## SX Virtual Link バックエンド（ブランチ feature/sxvl-backend）
+
+WN-G300TVGR の内蔵チューナー（GV-DTX051）を、USB 直結ではなく
+LAN 越しに使うためのバックエンド（`internal/sxvldev`）。
+`--sxvl <WN-G300TVGR の IP>` を付けると、probe / card / record が
+SXUPTP（SX Virtual Link）プロトコルで機器サーバー越しに動きます。
+
+```bash
+./recgvmvpfz probe --sxvl 192.0.2.199
+./recgvmvpfz record --channel 27 --out rec.ts --sxvl 192.0.2.199 --device dev-001/011/0
+```
+
+前提と注意:
+
+- `--device` はこの場合、サーバー上のデバイスパス
+  （`dev-001/011/0` の形。再起動や再接続で変わる）を指します。
+  省略時は GV-DTX051（04bb:053d）を機器一覧から探します
+- 接続中はキープアライブ（KA）を維持し、終了時は必ず
+  EXEC DISCONNECT を送って機器を解放します。公式クライアント
+  （SX Virtual Link）が同じ機器を掴んでいる間は使えません
+- プロトコル実装は単独プロジェクト sxvl から取り込んだもの
+  （`internal/sxvl/`、経緯は `internal/sxvl/NOTES.md`）
+- 状態: 実装と単体テストまで。**実機 end-to-end は未確認**
+  （LAN 内のマシン など LAN 内のマシンで確認予定）
+
 ## 使い方
 
 ```text
@@ -83,6 +108,8 @@ recgvmvpfz tuner-restart --host IP [--force]
 
 共通のフラグ:
   --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
+  --sxvl HOST      SX Virtual Link の機器サーバー（WN-G300TVGR の IP）。
+                   指定時は USB の代わりに LAN 越しに接続する
   --idle-fw FILE   idle ファームウェア（既定 gvmvpfz_idle.bin）
   --trc-fw FILE    trc ファームウェア（既定 gvmvpfz_trc.bin、record のみ）
   --debug          途中経過を stderr に出す

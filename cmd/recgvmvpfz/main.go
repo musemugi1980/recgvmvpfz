@@ -35,6 +35,10 @@ const usage = `使い方:
 
 共通のフラグ:
   --device PATH    機器ファイル（/dev/bus/usb/BBB/DDD）。空なら自動で探す
+  --sxvl HOST      SX Virtual Link の機器サーバー（WN-G300TVGR の IP）。
+                   指定時は USB の代わりに LAN 越しに接続する。
+                   この場合 --device はサーバー上のデバイスパス
+                   （例 dev-001/011/0）を指し、空なら GV-DTX051 を探す
   --idle-fw FILE   idle ファームウェア（既定 gvmvpfz_idle.bin）
   --trc-fw FILE    trc ファームウェア（既定 gvmvpfz_trc.bin、record のみ）
   --debug          途中経過を stderr に出す
@@ -48,6 +52,7 @@ record のフラグ:
 
 type commonFlags struct {
 	device       string
+	sxvl         string
 	idleFW       string
 	trcFW        string
 	debug        bool
@@ -56,7 +61,8 @@ type commonFlags struct {
 
 func addCommon(fs *flag.FlagSet) *commonFlags {
 	c := &commonFlags{}
-	fs.StringVar(&c.device, "device", "", "機器ファイルの場所")
+	fs.StringVar(&c.device, "device", "", "機器ファイルの場所（--sxvl 時はデバイスパス）")
+	fs.StringVar(&c.sxvl, "sxvl", "", "SX Virtual Link の機器サーバーの IP")
 	fs.StringVar(&c.idleFW, "idle-fw", "", "idle ファームウェアの場所")
 	fs.StringVar(&c.trcFW, "trc-fw", "", "trc ファームウェアの場所")
 	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
@@ -91,7 +97,7 @@ func findPath(c *commonFlags) (string, mb86h57.Profile, error) {
 
 // openPath は機器ファイルを開き、インターフェースを取る。
 // 実機の記述子が読めればエンドポイントはそちらを優先する。
-func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice, *mb86h57.Device, error) {
+func openPath(path string, profile mb86h57.Profile, c *commonFlags) (rawDevice, *mb86h57.Device, error) {
 	raw, err := platOpen(path)
 	if err != nil {
 		return nil, nil, err
@@ -102,7 +108,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice,
 	}
 	dev := mb86h57.New(raw, profile)
 	dev.SkipInterruptSetup = c.skipIntSetup
-	if eps, err := platEndpoints(raw, path); err == nil {
+	if eps, err := raw.Endpoints(); err == nil {
 		dev.ApplyEndpoints(eps)
 	}
 	if c.debug {
@@ -115,8 +121,11 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice,
 	return raw, dev, nil
 }
 
-// openDevice は機器を探して開く。
-func openDevice(c *commonFlags) (*rawDevice, *mb86h57.Device, error) {
+// openDevice は機器を探して開く。--sxvl 指定時は LAN 越しに開く。
+func openDevice(c *commonFlags) (rawDevice, *mb86h57.Device, error) {
+	if c.sxvl != "" {
+		return openSXVLDevice(c)
+	}
 	path, profile, err := findPath(c)
 	if err != nil {
 		return nil, nil, err
@@ -128,7 +137,7 @@ func openDevice(c *commonFlags) (*rawDevice, *mb86h57.Device, error) {
 // セッション終了後しばらくするとファームがハングして STATE が
 // 0xFFFF に化けることがある。USB バスリセットでは復旧しない
 // （dmesg でリセット実行を確認済み）ため、抜き挿しを促す。
-func ensureUsable(c *commonFlags, raw *rawDevice, dev *mb86h57.Device) (*rawDevice, *mb86h57.Device, error) {
+func ensureUsable(c *commonFlags, raw rawDevice, dev *mb86h57.Device) (rawDevice, *mb86h57.Device, error) {
 	st, err := dev.ReadState()
 	w, _ := dev.ChipWindow()
 	sane := err == nil && (st == 0x0000 || st == 0x0010 || st == 0x0011 || st == 0x0001 || w == "MB8AC018")
@@ -530,7 +539,7 @@ loop:
 				fmt.Fprintf(os.Stderr, "経過 %s: 受信 %d バイト（強度 %d/100、STATE 0x%04x、IRQ 0x%04x%s）\n",
 					time.Since(started).Round(time.Second), received, strength, st, irq, extra)
 			}
-		case chunk, ok := <-strm.Chunks:
+		case chunk, ok := <-strm.Chunks():
 			if !ok {
 				break loop
 			}
@@ -556,9 +565,9 @@ loop:
 		}
 	}
 	fmt.Fprintf(os.Stderr, "終了: %d バイト（受信 %d バイト、URB エラー %d、捨てた塊 %d）\n",
-		total, received, strm.Errors, strm.Dropped)
-	if strm.ReapError != nil {
-		fmt.Fprintf(os.Stderr, "受信の回収が失敗していました: %v\n", strm.ReapError)
+		total, received, strm.Errors(), strm.Dropped())
+	if strm.ReapError() != nil {
+		fmt.Fprintf(os.Stderr, "受信の回収が失敗していました: %v\n", strm.ReapError())
 	}
 	// 公式の終了処理でセッションを閉じる（2 段階停止 → IDLE
 	// → セキュアリソースの解放）。これをしないとプロセス

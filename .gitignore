@@ -1,2 +1,5 @@
 *.bin
 /recgvmvpfz
+
+# Windows build artifact
+/recgvmvpfz.exe
