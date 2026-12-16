@@ -118,6 +118,18 @@ func (d *Device) ClearHalt(endpoint uint8) error {
 	return nil
 }
 
+// setupUint64 は WINUSB_SETUP_PACKET を uint64 に詰める。
+// WinUsb_ControlTransfer の SetupPacket 引数は「ポインタではなく
+// 値渡し」で、8 バイト構造体はそのままレジスタに載る。ポインタを
+// 渡すとドライバがアドレスのバイト列をセットアップパケットと
+// 解釈してしまい、全ての制御転送が失敗する（実機で確認した
+// 2026-12-16 のバグ）。
+func setupUint64(sp winusbSetupPacket) uint64 {
+	return uint64(sp.RequestType) | uint64(sp.Request)<<8 |
+		uint64(sp.Value)<<16 | uint64(sp.Index)<<32 |
+		uint64(sp.Length)<<48
+}
+
 // Control は制御転送を 1 回行い、受け渡したバイト数を返す。
 // requestType の bit 7 が立っていれば、data に受け取る。
 func (d *Device) Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error) {
@@ -140,7 +152,7 @@ func (d *Device) Control(requestType, request byte, value, index uint16, data []
 	}
 	var transferred uint32
 	r1, _, callErr := procWinUsbControlTransfer.Call(
-		d.usb, uintptr(unsafe.Pointer(&setup)),
+		d.usb, uintptr(setupUint64(setup)),
 		uintptr(unsafe.Pointer(bufPtr)), uintptr(len(data)),
 		uintptr(unsafe.Pointer(&transferred)), uintptr(unsafe.Pointer(ov)))
 	if r1 != 0 {
@@ -154,6 +166,32 @@ func (d *Device) Control(requestType, request byte, value, index uint16, data []
 		return overlappedWait(d.file, ov, t)
 	}
 	return 0, fmt.Errorf("制御転送が失敗した: %w", callErr)
+}
+
+// ControlSync は overlapped を渡さない同期形の制御転送。
+// 仮想 USB スタックなど、非同期の制御転送を受け付けない環境の
+// 切り分けとフォールバックに使う。期限は指定できない。
+func (d *Device) ControlSync(requestType, request byte, value, index uint16, data []byte) (int, error) {
+	if len(data) > 0xffff {
+		return 0, fmt.Errorf("制御転送のデータが長すぎる")
+	}
+	setup := winusbSetupPacket{
+		RequestType: requestType, Request: request,
+		Value: value, Index: index, Length: uint16(len(data)),
+	}
+	var bufPtr *byte
+	if len(data) > 0 {
+		bufPtr = &data[0]
+	}
+	var transferred uint32
+	r1, _, callErr := procWinUsbControlTransfer.Call(
+		d.usb, uintptr(setupUint64(setup)),
+		uintptr(unsafe.Pointer(bufPtr)), uintptr(len(data)),
+		uintptr(unsafe.Pointer(&transferred)), 0)
+	if r1 == 0 {
+		return 0, fmt.Errorf("同期の制御転送が失敗した: %w", callErr)
+	}
+	return int(transferred), nil
 }
 
 // pipeXfer はバルク / 割り込みの単発転送（overlapped + 期限つき待ち）。
