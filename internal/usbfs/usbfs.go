@@ -11,6 +11,8 @@
 //
 // 使うのは、機器の記述子を読むこと、インターフェースを取ること、
 // 制御転送、URB を何個も投げておくバルクの受信（Stream）だけ。
+//go:build linux
+
 package usbfs
 
 import (
@@ -18,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"recgvmvpfz/internal/usbdev"
 	"runtime"
 	"sort"
 	"sync"
@@ -102,10 +105,8 @@ func ioctl(fd int, request, arg uintptr) (uintptr, error) {
 	}
 }
 
-// ID は USB のベンダーと製品の番号。
-type ID struct{ Vendor, Product uint16 }
-
-func (id ID) String() string { return fmt.Sprintf("%04x:%04x", id.Vendor, id.Product) }
+// ID は USB のベンダーと製品の番号（usbdev.ID の別名）。
+type ID = usbdev.ID
 
 // DeviceRoot は usbfs の機器ファイルの置き場。試験で差し替える。
 var DeviceRoot = "/dev/bus/usb"
@@ -301,54 +302,6 @@ func (d *Device) Close() error {
 	return syscall.Close(d.fd)
 }
 
-// ControlCall は Mock が記録した制御転送 1 回分。
-type ControlCall struct {
-	RequestType, Request byte
-	Value, Index         uint16
-	// Data は送った内容（OUT）または受け取るための入れ物（IN）の写し。
-	Data []byte
-}
-
-// Mock は Transport の試験用の偽物。送られた制御転送を記録し、
-// Handler が決めた答えを返す。Handler が nil のときは、IN なら
-// 先頭が 1（成功）のゼロ埋め、OUT なら送った長さを返す。
-type Mock struct {
-	mu      sync.Mutex
-	Calls   []ControlCall
-	Handler func(c ControlCall) ([]byte, error)
-}
-
-// Control は制御転送を記録し、Handler（または既定）の答えを data に写す。
-func (m *Mock) Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	call := ControlCall{
-		RequestType: requestType, Request: request, Value: value, Index: index,
-		Data: append([]byte(nil), data...),
-	}
-	m.Calls = append(m.Calls, call)
-	if m.Handler != nil {
-		resp, err := m.Handler(call)
-		if err != nil {
-			return 0, err
-		}
-		return copy(data, resp), nil
-	}
-	if requestType&0x80 != 0 {
-		// IN: 先頭 1 バイトを成功（1）にしたゼロ埋めを返す。
-		out := make([]byte, len(data))
-		if len(out) > 0 {
-			out[0] = 1
-		}
-		return copy(data, out), nil
-	}
-	// OUT: 送ったぶんだけ書けたことにする。
-	return len(data), nil
-}
-
-// Reset は記録した呼び出しを消す。
-func (m *Mock) Reset() {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.Calls = nil
-}
+// ControlCall / Mock は usbdev 側の定義の別名（互換のため）。
+type ControlCall = usbdev.ControlCall
+type Mock = usbdev.Mock

@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"recgvmvpfz/internal/usbfs"
+	"recgvmvpfz/internal/usbdev"
 )
 
 // ベンダリクエストとレジスタ。
@@ -42,7 +42,7 @@ const (
 )
 
 // Transport は mb86h57 が機器と話すのに必要な転送一式。
-// usbfs.Device が実装する。
+// usbfs.Device（Linux）と winusb.Device（Windows）が実装する。
 type Transport interface {
 	Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error)
 	BulkWrite(endpoint uint8, data []byte, timeoutMS uint32) (int, error)
@@ -94,8 +94,8 @@ func New(t Transport, p Profile) *Device {
 // ApplyEndpoints は実機の記述子から読んだエンドポイントで既定値を
 // 上書きする。バルク OUT の最初、バルク IN の最初、割り込み IN の
 // 最初をそれぞれファームウェア投入・TS・ACK とみなす。
-func (d *Device) ApplyEndpoints(eps []usbfs.Endpoint) {
-	var out, ts, intr *usbfs.Endpoint
+func (d *Device) ApplyEndpoints(eps []usbdev.Endpoint) {
+	var out, ts, intr *usbdev.Endpoint
 	for i := range eps {
 		ep := &eps[i]
 		switch {

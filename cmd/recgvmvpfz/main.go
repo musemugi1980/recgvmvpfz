@@ -21,7 +21,6 @@ import (
 
 	"recgvmvpfz/internal/mb86h57"
 	"recgvmvpfz/internal/stream"
-	"recgvmvpfz/internal/usbfs"
 )
 
 const usage = `使い方:
@@ -63,7 +62,7 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 // findPath は機器ファイルの場所と Profile を決める。
 func findPath(c *commonFlags) (string, mb86h57.Profile, error) {
 	if c.device != "" {
-		id, err := usbfs.ReadID(c.device)
+		id, err := platReadID(c.device)
 		if err != nil {
 			return "", mb86h57.Profile{}, err
 		}
@@ -74,7 +73,7 @@ func findPath(c *commonFlags) (string, mb86h57.Profile, error) {
 		return c.device, p, nil
 	}
 	for _, p := range mb86h57.Profiles {
-		found, err := usbfs.Find(p.ID)
+		found, err := platFind(p.ID)
 		if err != nil {
 			return "", mb86h57.Profile{}, err
 		}
@@ -87,8 +86,8 @@ func findPath(c *commonFlags) (string, mb86h57.Profile, error) {
 
 // openPath は機器ファイルを開き、インターフェースを取る。
 // 実機の記述子が読めればエンドポイントはそちらを優先する。
-func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*usbfs.Device, *mb86h57.Device, error) {
-	raw, err := usbfs.Open(path)
+func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice, *mb86h57.Device, error) {
+	raw, err := platOpen(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -98,7 +97,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*usbfs.Devi
 	}
 	dev := mb86h57.New(raw, profile)
 	dev.SkipInterruptSetup = c.skipIntSetup
-	if eps, err := usbfs.ReadEndpoints(path); err == nil {
+	if eps, err := platEndpoints(raw, path); err == nil {
 		dev.ApplyEndpoints(eps)
 	}
 	if c.debug {
@@ -112,7 +111,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*usbfs.Devi
 }
 
 // openDevice は機器を探して開く。
-func openDevice(c *commonFlags) (*usbfs.Device, *mb86h57.Device, error) {
+func openDevice(c *commonFlags) (*rawDevice, *mb86h57.Device, error) {
 	path, profile, err := findPath(c)
 	if err != nil {
 		return nil, nil, err
@@ -124,7 +123,7 @@ func openDevice(c *commonFlags) (*usbfs.Device, *mb86h57.Device, error) {
 // セッション終了後しばらくするとファームがハングして STATE が
 // 0xFFFF に化けることがある。USB バスリセットでは復旧しない
 // （dmesg でリセット実行を確認済み）ため、抜き挿しを促す。
-func ensureUsable(c *commonFlags, raw *usbfs.Device, dev *mb86h57.Device) (*usbfs.Device, *mb86h57.Device, error) {
+func ensureUsable(c *commonFlags, raw *rawDevice, dev *mb86h57.Device) (*rawDevice, *mb86h57.Device, error) {
 	st, err := dev.ReadState()
 	w, _ := dev.ChipWindow()
 	sane := err == nil && (st == 0x0000 || st == 0x0010 || st == 0x0011 || st == 0x0001 || w == "MB8AC018")

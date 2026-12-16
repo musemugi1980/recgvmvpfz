@@ -43,6 +43,28 @@ go build -o recgvmvpfz ./cmd/recgvmvpfz
 go test ./...
 ```
 
+## Windows 版（WinUSB バックエンド、ブランチ feature/winusb-backend）
+
+機器アクセス層は OS ごとに分かれていて、Linux は usbfs、
+Windows は WinUSB（`internal/winusb`、cgo / libusb なしで
+winusb.dll を直接呼ぶ）を使います。プロトコル本体は共通です。
+
+```bat
+go build -o recgvmvpfz.exe ./cmd/recgvmvpfz
+```
+
+前提と注意:
+
+- 対象機器には **WinUSB ドライバが割り当たっていること**。
+  純正ドライバ（gvmvpfz.sys）が掴んでいる機器は開けません。
+  Zadig で WinUSB に付け替えるか、WinUSB 用 INF で割り当てて
+  ください（その個体では mAgicTV は使えなくなります）
+- `--device` にはデバイスインターフェースのパス
+  （`\\?\usb#vid_04bb&pid_0533#...` の形）を渡します。
+  省略時は VID/PID で自動探索します
+- 状態: Windows 向けクロスビルドと vet は通過。**実機確認は
+  まだ**（2026-12-16 時点）
+
 ## 使い方
 
 ```text
@@ -134,7 +156,8 @@ Python プローブで段階的に確認した内容を Go に移植しました
   復旧は抜き挿しのみです
 
 未確認: FZ-LO の 30 分録画（180 秒まで確認済み）、
-1seg だけを取り出す方法、周期対の標準動作への組み込み。
+1seg だけを取り出す方法、周期対の標準動作への組み込み、
+Windows 版（WinUSB バックエンド）の実機確認。
 
 ## ライセンス
 

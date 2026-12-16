@@ -7,16 +7,16 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"recgvmvpfz/internal/usbfs"
+	"recgvmvpfz/internal/usbdev"
 )
 
 // fakeTransport は Transport の記録用偽物。
 type fakeTransport struct {
-	calls []usbfs.ControlCall
+	calls []usbdev.ControlCall
 }
 
 func (f *fakeTransport) Control(requestType, request byte, value, index uint16, data []byte, timeoutMS uint32) (int, error) {
-	f.calls = append(f.calls, usbfs.ControlCall{
+	f.calls = append(f.calls, usbdev.ControlCall{
 		RequestType: requestType, Request: request, Value: value, Index: index,
 		Data: append([]byte(nil), data...),
 	})
@@ -28,7 +28,7 @@ func (f *fakeTransport) BulkWrite(endpoint uint8, data []byte, timeoutMS uint32)
 }
 
 func (f *fakeTransport) InterruptRead(endpoint uint8, length int, timeoutMS uint32) ([]byte, error) {
-	return nil, usbfs.ErrTimeout
+	return nil, usbdev.ErrTimeout
 }
 
 func (f *fakeTransport) ClearHalt(endpoint uint8) error { return nil }

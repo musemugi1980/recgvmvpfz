@@ -3,13 +3,13 @@
 
 package mb86h57
 
-import "recgvmvpfz/internal/usbfs"
+import "recgvmvpfz/internal/usbdev"
 
 // Profile は機種ごとの USB ID とエンドポイントの既定値。
 // 開いたあと実機の記述子が読めれば、そちらを優先する（device.go）。
 type Profile struct {
 	Name     string
-	ID       usbfs.ID
+	ID       usbdev.ID
 	Verified bool // 実機で受信まで確認済みか
 	EPOut    uint8
 	EPTS     uint8
@@ -27,18 +27,18 @@ type Profile struct {
 // TUNER_ACCESS_REVIEW.md）。ただし 053d 実機の記述子は未取得で、
 // エンドポイントは FZ 系の値を仮置きするので Verified=false。
 var Profiles = []Profile{
-	{Name: "GV-MVP/FZ-LO", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053e},
+	{Name: "GV-MVP/FZ-LO", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053e},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
-	{Name: "GV-MVP/FZ", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0533},
+	{Name: "GV-MVP/FZ", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x0533},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
-	{Name: "GV-MVP/FZ/WH", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x0539},
+	{Name: "GV-MVP/FZ/WH", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x0539},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
-	{Name: "GV-DTX051", ID: usbfs.ID{Vendor: 0x04bb, Product: 0x053d},
+	{Name: "GV-DTX051", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053d},
 		Verified: false, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 }
 
 // ProfileFor は USB ID に対応する Profile を返す。
-func ProfileFor(id usbfs.ID) (Profile, bool) {
+func ProfileFor(id usbdev.ID) (Profile, bool) {
 	for _, p := range Profiles {
 		if p.ID == id {
 			return p, true

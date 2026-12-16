@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 musemugi1980
 
+//go:build linux
+
 package usbfs
 
 import (
 	"fmt"
 	"os"
+	"recgvmvpfz/internal/usbdev"
 )
 
-// Endpoint はコンフィギュレーション記述子から読んだエンドポイント。
-type Endpoint struct {
-	Address   uint8 // bit7: 1=IN、bit3..0: 番号
-	Interrupt bool  // true: 割り込み転送、false: バルク転送
-	MaxPacket int
-}
+// Endpoint はコンフィギュレーション記述子から読んだエンドポイント
+// （usbdev.Endpoint の別名）。
+type Endpoint = usbdev.Endpoint
 
 // ReadEndpoints は機器ファイルの記述子列をたどり、最初に見つかる
 // インターフェースのエンドポイントを返す。FZ と FZ-LO のように

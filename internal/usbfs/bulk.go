@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 musemugi1980
 
+//go:build linux
+
 package usbfs
 
 import (

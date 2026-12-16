@@ -6,6 +6,8 @@
 // rechz2w 経由で写したもので、バルクの URB を何個も投げておく受信の
 // 仕組みはそのまま使っている。
 
+//go:build linux
+
 package usbfs
 
 import (
