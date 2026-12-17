@@ -76,6 +76,17 @@ type Device struct {
 	// 解放済み IDLE からの再認証が CER_START で弾かれる原因が
 	// 解放そのものか、一括設定の再送か、を切り分けるために使う。
 	SkipInterruptSetup bool
+
+	// ShutdownVariant は診断用: Shutdown の解放列を変える。
+	// "" なら公式の録画パスどおり (停止前に (3, 2)、IDLE 後に
+	// (3, 1) と (9, 0))。公式のスキャンパスは IDLE 後に解放を
+	// 1 回だけ送り、セッションは破壊されない (2026-12-17 実機
+	// キャプチャ)。その 1 回の (kind, index) は未復号のため、
+	// 候補を切り替えられるようにしてある:
+	//   "scan9"  解放は IDLE 後に (9, 0) のみ
+	//   "scan32" 解放は IDLE 後に (3, 2) のみ
+	//   "none"   解放を送らない
+	ShutdownVariant string
 }
 
 func (d *Device) logf(format string, args ...any) {
@@ -480,7 +491,14 @@ func (d *Device) apiStep(cmd [6]byte, want uint16, name string) {
 // 解放だけを行う。公式の中継系コマンド（0x06 ファミリや
 // 0x04020200）は中継セッションを開いていないので送らない。
 // 終了処理の失敗で呼び出し側の結果は変えない（ログのみ）。
+//
+// ShutdownVariant が指定された場合は解放列だけを変える
+// (停止・IDLE 遷移は公式どおり)。公式スキャンパスの
+// 「解放 1 回でセッションを残す」閉じ方の再現実験用。
 func (d *Device) Shutdown() {
+	if d.ShutdownVariant != "" {
+		d.logf("shutdown: variant %q (診断)", d.ShutdownVariant)
+	}
 	st, err := d.ReadState()
 	if err != nil {
 		d.logf("shutdown: STATE が読めない: %v", err)
@@ -502,7 +520,9 @@ func (d *Device) Shutdown() {
 				d.logf("shutdown: IRQ 全クリア後の STATE 0x%04x", st2)
 			}
 		}
-		d.releaseLog(3, 2)
+		if d.ShutdownVariant == "" {
+			d.releaseLog(3, 2)
+		}
 		d.apiStep([6]byte{0x00, 0x00, 0x05, 0x00, 0x00, 0x04}, 0x0004, "停止 (サブ 0x04)")
 		// 公式アプリは停止ステップの後に第 2 バンク
 		// (0x901b0) へ 0x0040 を書く（両キャプチャで確認）。
@@ -520,8 +540,21 @@ func (d *Device) Shutdown() {
 		d.logf("shutdown: 想定外の STATE 0x%04x なので何もしない", st)
 		return
 	}
-	d.releaseLog(3, 1)
-	d.releaseLog(9, 0)
+	switch d.ShutdownVariant {
+	case "":
+		d.releaseLog(3, 1)
+		d.releaseLog(9, 0)
+	case "scan9":
+		d.releaseLog(9, 0)
+	case "scan32":
+		d.releaseLog(3, 2)
+	case "none":
+		// 解放を送らない。
+	default:
+		d.logf("shutdown: 未知の variant %q なので公式どおり解放する", d.ShutdownVariant)
+		d.releaseLog(3, 1)
+		d.releaseLog(9, 0)
+	}
 }
 
 // ContentsKey は retainSecureEP で得た Contents Key（未取得なら nil）。

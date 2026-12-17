@@ -47,11 +47,12 @@ record のフラグ:
 `
 
 type commonFlags struct {
-	device       string
-	idleFW       string
-	trcFW        string
-	debug        bool
-	skipIntSetup bool
+	device          string
+	idleFW          string
+	trcFW           string
+	debug           bool
+	skipIntSetup    bool
+	shutdownVariant string
 }
 
 func addCommon(fs *flag.FlagSet) *commonFlags {
@@ -61,6 +62,7 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.trcFW, "trc-fw", "", "trc ファームウェアの場所")
 	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
 	fs.BoolVar(&c.skipIntSetup, "skip-interrupt-setup", false, "診断用: 認証前の割り込み一括設定を送らない")
+	fs.StringVar(&c.shutdownVariant, "shutdown-variant", "", "診断用: 終了時の解放列 (scan9 / scan32 / none。空なら公式どおり)")
 	return c
 }
 
@@ -102,6 +104,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice,
 	}
 	dev := mb86h57.New(raw, profile)
 	dev.SkipInterruptSetup = c.skipIntSetup
+	dev.ShutdownVariant = c.shutdownVariant
 	if eps, err := platEndpoints(raw, path); err == nil {
 		dev.ApplyEndpoints(eps)
 	}
