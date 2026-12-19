@@ -47,11 +47,13 @@ record のフラグ:
 `
 
 type commonFlags struct {
-	device       string
-	idleFW       string
-	trcFW        string
-	debug        bool
-	skipIntSetup bool
+	device          string
+	idleFW          string
+	trcFW           string
+	debug           bool
+	skipIntSetup    bool
+	shutdownVariant string
+	forceFFFF       bool
 }
 
 func addCommon(fs *flag.FlagSet) *commonFlags {
@@ -61,6 +63,8 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 	fs.StringVar(&c.trcFW, "trc-fw", "", "trc ファームウェアの場所")
 	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
 	fs.BoolVar(&c.skipIntSetup, "skip-interrupt-setup", false, "診断用: 認証前の割り込み一括設定を送らない")
+	fs.StringVar(&c.shutdownVariant, "shutdown-variant", "", "診断用: 終了時の解放列 (scan9 / scan32 / none。空なら公式どおり)")
+	fs.BoolVar(&c.forceFFFF, "force-ffff", false, "診断用: STATE 0xffff でも諦めずに認証を強行する（2026-12-18 の実験では復旧しなかった。状態観察用であり復旧手段ではない）")
 	return c
 }
 
@@ -102,6 +106,7 @@ func openPath(path string, profile mb86h57.Profile, c *commonFlags) (*rawDevice,
 	}
 	dev := mb86h57.New(raw, profile)
 	dev.SkipInterruptSetup = c.skipIntSetup
+	dev.ShutdownVariant = c.shutdownVariant
 	if eps, err := platEndpoints(raw, path); err == nil {
 		dev.ApplyEndpoints(eps)
 	}
@@ -133,6 +138,10 @@ func ensureUsable(c *commonFlags, raw *rawDevice, dev *mb86h57.Device) (*rawDevi
 	w, _ := dev.ChipWindow()
 	sane := err == nil && (st == 0x0000 || st == 0x0010 || st == 0x0011 || st == 0x0001 || w == "MB8AC018")
 	if sane {
+		return raw, dev, nil
+	}
+	if c.forceFFFF {
+		fmt.Fprintf(os.Stderr, "force-ffff (診断): STATE 0x%04x / window %q でも続行する\n", st, w)
 		return raw, dev, nil
 	}
 	return nil, nil, fmt.Errorf("機器のファームウェアが応答しない状態です (STATE 0x%04x)。USB バスリセットでは復旧しないため、機器を一度抜き挿ししてください", st)
@@ -183,6 +192,30 @@ func bootToIdle(dev *mb86h57.Device, c *commonFlags) error {
 			return fmt.Errorf("IDLE 状態での再認証に失敗 (%v)。一度抜き挿ししてから実行してください", err)
 		}
 		return nil
+	case 0xffff:
+		if !c.forceFFFF {
+			return fmt.Errorf("想定外の STATE 0x%04x", st)
+		}
+		// 診断: 公式ドライバが再起動直後の 0xffff 表示から初期化
+		// (interrupt setup [03] を含む) で 0x0010 へ復帰した例がある
+		// (2026-12-17 再起動キャプチャ)。Authenticate は interrupt
+		// setup から始まるので、そのまま認証を強行してみる。
+		if err := dev.Authenticate(); err != nil {
+			return fmt.Errorf("0xffff からの認証強行に失敗: %w", err)
+		}
+		st2, err := dev.ReadState()
+		if err != nil {
+			return err
+		}
+		switch st2 {
+		case 0x0010:
+			_, err := dev.GoIdle()
+			return err
+		case 0x0011:
+			return nil
+		default:
+			return fmt.Errorf("認証強行後の STATE が想定外 0x%04x", st2)
+		}
 	default:
 		return fmt.Errorf("想定外の STATE 0x%04x", st)
 	}
