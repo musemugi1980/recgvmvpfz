@@ -64,7 +64,7 @@ func addCommon(fs *flag.FlagSet) *commonFlags {
 	fs.BoolVar(&c.debug, "debug", false, "途中経過を出す")
 	fs.BoolVar(&c.skipIntSetup, "skip-interrupt-setup", false, "診断用: 認証前の割り込み一括設定を送らない")
 	fs.StringVar(&c.shutdownVariant, "shutdown-variant", "", "診断用: 終了時の解放列 (scan9 / scan32 / none。空なら公式どおり)")
-	fs.BoolVar(&c.forceFFFF, "force-ffff", false, "診断用: STATE 0xffff でも諦めずに認証を強行する")
+	fs.BoolVar(&c.forceFFFF, "force-ffff", false, "診断用: STATE 0xffff でも諦めずに認証を強行する（2026-12-18 の実験では復旧しなかった。状態観察用であり復旧手段ではない）")
 	return c
 }
 
