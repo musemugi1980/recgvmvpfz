@@ -24,8 +24,12 @@ type Profile struct {
 // GV-DTX051 は WN-G300TVGR 内蔵チューナーの USB ID で、純正ドライバ
 // gvdtx051.sys が gvmvpfz.sys と同一ビルド（名前文字列のみ差）、
 // ファームウェア4本もバイト同一と確認済み（2026-12-15、
-// TUNER_ACCESS_REVIEW.md）。ただし 053d 実機の記述子は未取得で、
-// エンドポイントは FZ 系の値を仮置きするので Verified=false。
+// TUNER_ACCESS_REVIEW.md）。実機の記述子も取得済みで、エンドポイントは
+// FZ 系の値と一致（0x02 OUT / 0x81 IN / 0x83 IN 64B、ほかに未使用の
+// 0x84 IN がある）。全手順（認証→B-CAS→選局→受信→復号→終了処理）を
+// 実機確認済み（2026-12-19、ch27 30 秒録画 + ffprobe）。
+// なお card のセッション終了後に別プロセスで再認証すると CER_START が
+// status 1 で拒否される（1 電源サイクル = 1 セッション。FZ 系と同様）。
 var Profiles = []Profile{
 	{Name: "GV-MVP/FZ-LO", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053e},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
@@ -34,7 +38,7 @@ var Profiles = []Profile{
 	{Name: "GV-MVP/FZ/WH", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x0539},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-DTX051", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053d},
-		Verified: false, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 }
 
 // ProfileFor は USB ID に対応する Profile を返す。

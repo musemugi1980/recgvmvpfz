@@ -15,6 +15,7 @@ Go だけで書いた 1 つのバイナリで、cgo・libusb を使わず、Linu
 | I-O DATA GV-MVP/FZ-LO | `04bb:053e` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-12、ch27 受信・復号・ffprobe まで） |
 | I-O DATA GV-MVP/FZ/WH | `04bb:0539` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-13。導出される AES 鍵は FZ-LO と同一 = シードはファミリー共通） |
 | I-O DATA GV-MVP/FZ | `04bb:0533` | 地デジ + 1seg（1 チューナー） | mini B-CAS（裏面スロット） | **済み**（2026-12-16、90 秒録画 + ffprobe + 終了処理まで。導出鍵も他 2 機種と同一） |
+| I-O DATA GV-DTX051 | `04bb:053d` | 地デジ + 1seg（1 チューナー） | B-CAS（カードスロット） | **済み**（2026-12-19、ch27 30 秒録画 + ffprobe まで。WN-G300TVGR の内蔵チューナーと同一モジュール） |
 
 FZ-LO はロジテック LAN-W300NDTV ルータ同梱向けの FZ 派生機種で、「PC では使用できない」と
 されていたモデルです。基板は小売 FZ と同じ TAYGETA-2（MB86H57A + Sony MJ111）で、
