@@ -73,7 +73,7 @@ go build -o recgvmvpfz.exe ./cmd/recgvmvpfz
 ```text
 recgvmvpfz probe  [共通]
 recgvmvpfz card   [共通]
-recgvmvpfz record --channel N [共通] [--out FILE] [--duration SEC] [--raw]
+recgvmvpfz record --channel N | --freq-khz K [共通] [--out FILE] [--duration SEC] [--raw]
 recgvmvpfz tuner-status --host IP
                    WN-G300TVGR の内蔵チューナー (GV-DTX051) のステータスを
                    Web UI 経由で表示する（有効（待機中）/ 有効（使用中）/ 無効）
@@ -89,8 +89,9 @@ recgvmvpfz tuner-restart --host IP [--force]
   --debug          途中経過を stderr に出す
 
 record のフラグ:
-  --channel N      物理チャンネル（必須）
-  --out FILE       出力先（既定 "-" = 標準出力）
+  --channel N      物理チャンネル（--freq-khz とどちらか必須）
+  --freq-khz K     中心周波数の直接指定（kHz。UHF チャンネルへ変換）
+  --out FILE       出力先（既定 "-" = 標準出力。進捗は stderr）
   --duration SEC   録画秒数（0 なら Ctrl-C まで）
   --raw            Contents Key による復号をしない
 
