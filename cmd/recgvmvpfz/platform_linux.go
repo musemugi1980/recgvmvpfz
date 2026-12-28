@@ -6,8 +6,8 @@
 package main
 
 import (
-	"recgvmvpfz/internal/usbdev"
-	"recgvmvpfz/internal/usbfs"
+	"github.com/musemugi1980/reccommon/usbdev"
+	"github.com/musemugi1980/reccommon/usbfs"
 )
 
 // rawDevice は OS ごとの機器デバイス（Linux では usbfs.Device）。

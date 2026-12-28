@@ -21,7 +21,7 @@ import (
 	"sync"
 	"time"
 
-	"recgvmvpfz/internal/usbdev"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 // ベンダリクエストとレジスタ。

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	rects "github.com/musemugi1980/reccommon/ts"
 	"recgvmvpfz/internal/mb86h57"
 	"recgvmvpfz/internal/stream"
 )
@@ -472,7 +473,7 @@ func cmdRecord(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "録画中: ch%d（強度 %d/100）\n", *channel, strength)
 	var total, received int64
-	pz := &stream.Packetizer{}
+	pz := &rects.Packetizer{}
 	// 20 秒ごとに信号強度を読む。純正ソフトが表示用に読むのと
 	// 同じ操作で、機器側のウォッチドッグ対策も兼ねる。
 	// あわせて受信量の経過を出す（止まった時点が見えるように）。

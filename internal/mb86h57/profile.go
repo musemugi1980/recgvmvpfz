@@ -3,7 +3,7 @@
 
 package mb86h57
 
-import "recgvmvpfz/internal/usbdev"
+import "github.com/musemugi1980/reccommon/usbdev"
 
 // Profile は機種ごとの USB ID とエンドポイントの既定値。
 // 開いたあと実機の記述子が読めれば、そちらを優先する（device.go）。

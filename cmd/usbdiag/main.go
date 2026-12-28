@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"os"
 
-	"recgvmvpfz/internal/usbdev"
-	"recgvmvpfz/internal/winusb"
+	"github.com/musemugi1980/reccommon/usbdev"
+	"github.com/musemugi1980/reccommon/winusb"
 )
 
 func main() {

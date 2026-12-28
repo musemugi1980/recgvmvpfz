@@ -47,17 +47,3 @@ func TestDecryptClearPacketUntouched(t *testing.T) {
 		t.Fatal("平文パケットで true")
 	}
 }
-
-func TestPacketizerResync(t *testing.T) {
-	p := &Packetizer{}
-	good := make([]byte, 188)
-	good[0] = 0x47
-	p.Write(append([]byte{0x00, 0x11, 0x22}, good...))
-	got := p.Next()
-	if got == nil || len(got) != 188 || got[0] != 0x47 {
-		t.Fatalf("resync 失敗: %v", got)
-	}
-	if p.Next() != nil {
-		t.Fatal("余分なパケットが出た")
-	}
-}

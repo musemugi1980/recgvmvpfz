@@ -7,7 +7,7 @@ import (
 	"encoding/hex"
 	"testing"
 
-	"recgvmvpfz/internal/usbdev"
+	"github.com/musemugi1980/reccommon/usbdev"
 )
 
 // fakeTransport は Transport の記録用偽物。

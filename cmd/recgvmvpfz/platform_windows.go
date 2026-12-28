@@ -6,8 +6,8 @@
 package main
 
 import (
-	"recgvmvpfz/internal/usbdev"
-	"recgvmvpfz/internal/winusb"
+	"github.com/musemugi1980/reccommon/usbdev"
+	"github.com/musemugi1980/reccommon/winusb"
 )
 
 // rawDevice は OS ごとの機器デバイス（Windows では winusb.Device）。
