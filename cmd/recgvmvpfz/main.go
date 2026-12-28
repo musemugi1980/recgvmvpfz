@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/musemugi1980/reccommon/isdbt"
 	rects "github.com/musemugi1980/reccommon/ts"
 	"recgvmvpfz/internal/mb86h57"
 	"recgvmvpfz/internal/stream"
@@ -312,6 +313,7 @@ func cmdRecord(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ExitOnError)
 	c := addCommon(fs)
 	channel := fs.Int("channel", 0, "物理チャンネル")
+	freqKHz := fs.Int("freq-khz", 0, "中心周波数の直接指定 (kHz、UHF チャンネルへ変換。--channel より優先)")
 	outPath := fs.String("out", "-", "出力先ファイル")
 	duration := fs.Int("duration", 0, "録画秒数（0 なら Ctrl-C まで）")
 	rawTS := fs.Bool("raw", false, "復号しない")
@@ -321,6 +323,13 @@ func cmdRecord(args []string) error {
 	keepaliveInterval := fs.Int("keepalive-interval", 20, "診断用: --keepalive の間隔（秒。poll は 58ms、periodic は 31 秒で固定）")
 	pidFilter := fs.Bool("pid-filter", false, "診断用: START 直後に純正と同じ PID フィルタ登録（ch27 の 42 件）を行う")
 	fs.Parse(args)
+	if *freqKHz > 0 {
+		ch, err := isdbt.UHFChannelForFreqKHz(uint32(*freqKHz))
+		if err != nil {
+			return err
+		}
+		*channel = ch
+	}
 	if *channel <= 0 {
 		return fmt.Errorf("--channel が必要です")
 	}
