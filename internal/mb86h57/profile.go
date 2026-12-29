@@ -30,6 +30,12 @@ type Profile struct {
 // 実機確認済み（2026-12-19、ch27 30 秒録画 + ffprobe）。
 // なお card のセッション終了後に別プロセスで再認証すると CER_START が
 // status 1 で拒否される（1 電源サイクル = 1 セッション。FZ 系と同様）。
+// GV-M2TV は Mac 専用機種で、本ツールの純正プロトコルの出典
+// (sh1ma/wanimochi-tv) の対象機種そのもの。エンドポイント構成は
+// FZ 系と一致し (0x02 OUT / 0x81 IN / 0x83 IN 64B、未使用の 0x84 IN)、
+// FZ 用の idle / trc ファームウェアがそのまま動くことを実機確認済み
+// (2026-12-29、card でカード ID・Contents Key 取得、ch27 30 秒録画
+// 276,785 パケット・TEI 0・復号済み・連続性エラー 0)。
 var Profiles = []Profile{
 	{Name: "GV-MVP/FZ-LO", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053e},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
@@ -38,6 +44,8 @@ var Profiles = []Profile{
 	{Name: "GV-MVP/FZ/WH", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x0539},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 	{Name: "GV-DTX051", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053d},
+		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
+	{Name: "GV-M2TV", ID: usbdev.ID{Vendor: 0x04bb, Product: 0x053a},
 		Verified: true, EPOut: 0x02, EPTS: 0x81, EPInt: 0x83},
 }
 

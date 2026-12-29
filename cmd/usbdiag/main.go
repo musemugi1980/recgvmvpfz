@@ -31,6 +31,7 @@ func run() error {
 		{Vendor: 0x04bb, Product: 0x0533},
 		{Vendor: 0x04bb, Product: 0x0539},
 		{Vendor: 0x04bb, Product: 0x053e},
+		{Vendor: 0x04bb, Product: 0x053a},
 	} {
 		p, err := winusb.Find(id)
 		if err != nil {
